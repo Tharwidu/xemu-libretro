@@ -4,7 +4,7 @@ What changed in the libretro core of this fork, newest first. Changes that come 
 
 ## December 2026
 
-- This fork: WizzardSK's core up to ba39f0c272 merged. Frame Output: Software gives its OpenGL context, buffers and frame back when the game is closed, as the core can be unloaded now. The AV Pack option is gone here too: it is always HDTV.
+- This fork: WizzardSK's core up to ba39f0c272 merged. Frame Output: Software gives its OpenGL context, buffers and frame back when the game is closed, as the core can be unloaded now. On Vulkan its renderer ends before the machine is taken down, which crashed the frontend as a game was closed. The AV Pack option is gone here too: it is always HDTV.
 - Vulkan: the core calls the device's own entry points. It loaded them only through the Vulkan loader, so every command of a frame went through the loader's dispatch first. NNshi measured about 1 fps more (21.7 to 22.6) in a DW3 scene.
 - Android: a disc at a saf:// path is in the drive again. QEMU dropped its path before the VFS driver saw it ("no URI given"), so the drive stayed empty and the Xbox started its dashboard.
 - Android: an Xbox disc image opened through Android's storage access (a saf:// path, as RetroArch hands over a game from a folder picked in its file browser) boots again. The check whether an image is an Xbox disc read it with fopen, which cannot open such a path, so the image was taken for a Chihiro game and the machine stopped at the Xbox logo (SecondarySamuel). The Patch Manager reads the game's title from such an image too, so its patches load.

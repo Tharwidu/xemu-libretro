@@ -5384,10 +5384,13 @@ RETRO_API void retro_unload_game(void)
     if (emu_thread_running) {
         /* while the guest still runs: the switch needs its CPU, and the
          * frontend destroys the device after this */
-        if (use_vulkan) {
+        if (use_vulkan && xemu_libretro_vk.active) {
             vk_park_renderer();
         } else if (!nv2a_libretro_switch_renderer(CONFIG_DISPLAY_RENDERER_NULL)) {
-            LRLOG_ERROR("[xemu] OpenGL: the renderer did not end\n");
+            /* OpenGL, and Vulkan on the core's own device (Frame Output:
+             * Software): left to the teardown, the Vulkan renderer needed its
+             * compute pipelines after they were destroyed, and crashed */
+            LRLOG_ERROR("[xemu] The renderer did not end\n");
         }
         emu_thread_running = false;
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_SIGNAL);
