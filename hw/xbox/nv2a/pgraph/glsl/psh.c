@@ -183,8 +183,99 @@ static uint32_t get_color_key_mask_for_texture(PGRAPHState *pg, int i)
     return get_colorkey_mask(color_format);
 }
 
+#ifdef LIBRETRO
+/* Native 2D Sampling, Texture Filtering (ui/libretro.c) */
+extern int xemu_libretro_native_2d;
+extern int xemu_libretro_texture_nearest;
+#else
+static int xemu_libretro_native_2d;
+static int xemu_libretro_texture_nearest;
+#endif
+
+/* PshState.clamp_tex_scale for the pending draw: the Internal Resolution
+ * Scale while Native 2D Sampling applies (on, above 1x), else 0. Additively
+ * blended draws are no longer left out: that missed MM3's transparent
+ * headlight texture, which then took the post-processing texture beside it
+ * (xemu-project/xemu#1771), and Breakdown's menu; with the option off by
+ * default and meant per game, a miss is worse than a glare sampled at 1x
+ * (NNshi) */
+int pgraph_glsl_native_2d_scale(PGRAPHState *pg)
+{
+    if (!qatomic_read(&xemu_libretro_native_2d) ||
+        pg->surface_scale_factor <= 1) {
+        return 0;
+    }
+    return MIN(pg->surface_scale_factor, 255);
+}
+
+/* Colour formats whose signed channels are decoded as they are (G8B8 has
+ * its own byte mapping) */
+static bool signed_rgba_format(unsigned int color_format)
+{
+    switch (color_format) {
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_A1R5G5B5:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_X1R5G5B5:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_A4R4G4B4:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_R5G6B5:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_A8R8G8B8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_X8R8G8B8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_L_DXT1_A1R5G5B5:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_L_DXT23_A8R8G8B8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_L_DXT45_A8R8G8B8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_A1R5G5B5:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_R5G6B5:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_A8R8G8B8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_X1R5G5B5:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_A4R4G4B4:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_X8R8G8B8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_A8B8G8R8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_B8G8R8A8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_R8G8B8A8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_A8B8G8R8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_B8G8R8A8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_R8G8B8A8:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool signed_rgba_has_alpha(unsigned int color_format)
+{
+    switch (color_format) {
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_X1R5G5B5:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_R5G6B5:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_X8R8G8B8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_R5G6B5:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_X1R5G5B5:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_X8R8G8B8:
+        return false;
+    default:
+        return true;
+    }
+}
+
+int pgraph_glsl_signed_blend(PGRAPHState *pg)
+{
+    const uint32_t blend = pgraph_reg_r(pg, NV_PGRAPH_BLEND);
+    const unsigned int equation = GET_MASK(blend, NV_PGRAPH_BLEND_EQN);
+    return (blend & NV_PGRAPH_BLEND_EN) && equation >= 5 ? equation : 0;
+}
+
 void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
 {
+    state->clamp_tex_scale = pgraph_glsl_native_2d_scale(pg);
+    state->signed_blend = pgraph_glsl_signed_blend(pg);
+    state->signed_rgba = 0;
+    state->signed_clamp = 0;
+    /* the game's own render targets (bloom, blur, the 3D picture) are read
+     * as the game asks (NNshi) */
+    state->clamp_tex_rt = state->clamp_tex_scale ? pg->tex_units_rt : 0;
+    /* high 4 bits: the units that are scaled depth buffers, low 4: those
+     * read through zpickTex (shaders.c compares the high ones) */
+    state->zeta_pick = (pg->tex_units_zeta & 0xf) << 4;
+    state->zeta_y16 = pg->tex_units_y16 & 0xf;
+    state->zeta_direct = pg->tex_units_zdirect & 0xf;
     state->window_clip_exclusive = pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER) &
                                    NV_PGRAPH_SETUPRASTER_WINDOWCLIPTYPE;
     state->combiner_control = pgraph_reg_r(pg, NV_PGRAPH_COMBINECTL);
@@ -291,6 +382,11 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
          * sampler's computed LOD; mipmapped filtering decodes each mip's taps. */
         bool gb = color_format == NV097_SET_TEXTURE_FORMAT_COLOR_SZ_G8B8 ||
                   color_format == NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_G8B8;
+        /* Other colour formats read with signed channels: the same decode
+         * on each channel as it is (NNshi: Fable A8R8G8B8, Midnight Club 3
+         * DXT1, Gunvalkyrie R5G6B5, Crimson Skies A8B8G8R8) */
+        bool rgba = signed_rgba_format(color_format);
+        bool sg = gb || rgba;
         unsigned mode = (state->shader_stage_program >> (i * 5)) & 31;
         unsigned mag_filter = GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MAG);
         bool linear_filter = mag_filter == 2 &&
@@ -301,12 +397,27 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
             (min_filter == NV_PGRAPH_TEXFILTER0_MIN_BOX_LOD0 ||
              min_filter == NV_PGRAPH_TEXFILTER0_MIN_BOX_NEARESTLOD ||
              min_filter == NV_PGRAPH_TEXFILTER0_MIN_BOX_TENT_LOD);
+        /* Native 2D Sampling: bit 4 + n of clamp_tex_rt, unit n is read
+         * with a filtering (not point) mag filter, which takes the 1x
+         * centre as it is (clampTex below) - unless Texture Filtering forces
+         * Nearest Neighbor, whose sampler is point */
+        if (state->clamp_tex_scale && mag_filter != 1 &&
+            !qatomic_read(&xemu_libretro_texture_nearest)) {
+            state->clamp_tex_rt |= 1 << (4 + i);
+        }
+        /* Scaled depth: a point-sampled depth buffer at the
+         * internal resolution (PshState.zeta_pick) */
+        if ((pg->tex_units_zeta & (1 << i)) && mag_filter == 1 &&
+            !cubemap && state->dim_tex[i] == 2) {
+            state->zeta_pick |= 1 << i;
+        }
         bool mixed_filter =
             (mag_filter == 1 && min_filter == NV_PGRAPH_TEXFILTER0_MIN_TENT_LOD0) ||
             (mag_filter == 2 && min_filter == NV_PGRAPH_TEXFILTER0_MIN_BOX_LOD0);
         bool mip_filter = false;
         bool mip_lod0 = false;
-        if (gb && !f.linear && !cubemap && state->dim_tex[i] == 2 &&
+        unsigned clamp_uv = 0;
+        if (sg && !f.linear && !cubemap && state->dim_tex[i] == 2 &&
             GET_MASK(tex_fmt, NV_PGRAPH_TEXFMT0_MIPMAP_LEVELS) > 1 &&
             (linear_filter || point_filter)) {
             uint32_t address = pgraph_reg_r(pg, NV_PGRAPH_TEXADDRESS0 + i * 4);
@@ -314,16 +425,23 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
             mip_lod0 = shape.max_mipmap_level == 0;
             /* GL uses BASE_LEVEL for the lower clamp, while Vulkan uses
              * minLod. Leave nonzero lower clamps and other address modes on
-             * the existing path until their backend differences are covered. */
-            mip_filter = shape.min_mipmap_level == 0 &&
-                GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRU) ==
-                    NV_PGRAPH_TEXADDRESS0_ADDRU_WRAP &&
-                GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRV) ==
-                    NV_PGRAPH_TEXADDRESS0_ADDRU_WRAP &&
+             * the existing path until their backend differences are covered.
+             * The other formats also take clamp to edge. */
+            unsigned addr_u = GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRU);
+            unsigned addr_v = GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRV);
+            bool u_ok = addr_u == NV_PGRAPH_TEXADDRESS0_ADDRU_WRAP ||
+                (rgba && addr_u == NV_PGRAPH_TEXADDRESS0_ADDRU_CLAMP_TO_EDGE);
+            bool v_ok = addr_v == NV_PGRAPH_TEXADDRESS0_ADDRU_WRAP ||
+                (rgba && addr_v == NV_PGRAPH_TEXADDRESS0_ADDRU_CLAMP_TO_EDGE);
+            clamp_uv = (addr_u == NV_PGRAPH_TEXADDRESS0_ADDRU_CLAMP_TO_EDGE ?
+                        1 : 0) |
+                       (addr_v == NV_PGRAPH_TEXADDRESS0_ADDRU_CLAMP_TO_EDGE ?
+                        2 : 0);
+            mip_filter = shape.min_mipmap_level == 0 && u_ok && v_ok &&
                 min_filter >= NV_PGRAPH_TEXFILTER0_MIN_BOX_NEARESTLOD &&
                 min_filter <= NV_PGRAPH_TEXFILTER0_MIN_TENT_TENT_LOD;
         }
-        if (gb && mode == PS_TEXTUREMODES_PROJECT2D && !cubemap &&
+        if (sg && mode == PS_TEXTUREMODES_PROJECT2D && !cubemap &&
             state->dim_tex[i] == 2 && !state->border_adjust[i] &&
             (GET_MASK(tex_fmt, NV_PGRAPH_TEXFMT0_MIPMAP_LEVELS) == 1 || mip_filter) &&
             state->colorkey_mode[i] == COLOR_KEY_NONE &&
@@ -334,6 +452,18 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
                 ((filter & NV_PGRAPH_TEXFILTER0_GSIGNED) ? 2 : 0) |
                 ((filter & NV_PGRAPH_TEXFILTER0_RSIGNED) ? 4 : 0) |
                 ((filter & NV_PGRAPH_TEXFILTER0_ASIGNED) ? 8 : 0);
+            /* A format without alpha reads it as 1.0, not as a signed
+             * 0xFF (-1/127) */
+            if (rgba && !signed_rgba_has_alpha(color_format)) {
+                signs &= ~8u;
+            }
+            if (signs && rgba) {
+                state->signed_rgba |= 1 << i;
+                if (mip_filter) {
+                    state->signed_clamp |= ((clamp_uv & 1) << i) |
+                                           ((clamp_uv >> 1) << (4 + i));
+                }
+            }
             if (signs) {
                 state->g8b8_signed[i] = signs | (linear_filter ? 16 : 0) |
                     (mixed_filter ? 64 | (mag_filter == 2 ? 32 : 16) : 0) |
@@ -341,6 +471,28 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
                         NV_PGRAPH_TEXFILTER0_MIN_BOX_TENT_LOD ? 64 : 0) |
                         (mip_lod0 ? 32 : 0) : 0);
             }
+        }
+        /* Debug > Profiler, Renderer Counters: every texture read with
+         * signed channels, and whether its shader decodes them */
+        if (filter & (NV_PGRAPH_TEXFILTER0_ASIGNED |
+                      NV_PGRAPH_TEXFILTER0_RSIGNED |
+                      NV_PGRAPH_TEXFILTER0_GSIGNED |
+                      NV_PGRAPH_TEXFILTER0_BSIGNED) &&
+            qatomic_read(&nv2a_prof_signed_on)) {
+            uint32_t address = pgraph_reg_r(pg, NV_PGRAPH_TEXADDRESS0 + i * 4);
+            nv2a_signed_tex_note(
+                i, color_format,
+                ((filter & NV_PGRAPH_TEXFILTER0_RSIGNED) ? 4 : 0) |
+                ((filter & NV_PGRAPH_TEXFILTER0_GSIGNED) ? 2 : 0) |
+                ((filter & NV_PGRAPH_TEXFILTER0_BSIGNED) ? 1 : 0) |
+                ((filter & NV_PGRAPH_TEXFILTER0_ASIGNED) ? 8 : 0),
+                mode, mag_filter, min_filter,
+                GET_MASK(tex_fmt, NV_PGRAPH_TEXFMT0_MIPMAP_LEVELS),
+                state->dim_tex[i], cubemap, f.linear,
+                GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRU),
+                GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRV),
+                state->border_adjust[i], state->colorkey_mode[i],
+                state->alphakill[i], mip_filter, state->g8b8_signed[i]);
         }
     }
 
@@ -787,7 +939,8 @@ static const char *get_sampler_type(struct PixelShader *ps, enum PS_TEXTUREMODES
 
     case PS_TEXTUREMODES_PROJECT2D:
         if (dim == 2) {
-            if (state->tex_x8y24[i] && ps->opts.vulkan) {
+            if (state->tex_x8y24[i] && ps->opts.vulkan &&
+                !(state->zeta_direct & (1 << i))) {
                 return "usampler2D";
             }
             if (state->tex_cubemap[i]) {
@@ -815,7 +968,8 @@ static const char *get_sampler_type(struct PixelShader *ps, enum PS_TEXTUREMODES
 
     case PS_TEXTUREMODES_PROJECT3D:
     case PS_TEXTUREMODES_DOT_STR_3D:
-        if (state->tex_x8y24[i] && ps->opts.vulkan) {
+        if (state->tex_x8y24[i] && ps->opts.vulkan &&
+            !(state->zeta_direct & (1 << i))) {
             return "usampler2D";
         }
         if (state->shadow_map[i]) {
@@ -874,7 +1028,11 @@ static void psh_append_shadowmap(const struct PixelShader *ps, int i, bool compa
 
     const char *comparison = shadow_comparison_map[ps->state->shadow_depth_func];
 
-    bool extract_msb_24b = ps->state->tex_x8y24[i] && ps->opts.vulkan;
+    /* the X8_Y24 copy holds the depth in its top 24 bits; a depth buffer
+     * sampled in place (zeta_direct) gives it normalized, as the copy's
+     * >> 8 / 0xFFFFFF does, its view's swizzle the same (R, 1, 0, 0) */
+    bool extract_msb_24b = ps->state->tex_x8y24[i] && ps->opts.vulkan &&
+                           !(ps->state->zeta_direct & (1 << i));
 
     mstring_append_fmt(
         vars, "%svec4 t%d_depth%s = textureProj(texSamp%d, %s(pT%d.xyw));\n",
@@ -885,6 +1043,12 @@ static void psh_append_shadowmap(const struct PixelShader *ps, int i, bool compa
         mstring_append_fmt(vars,
                            "vec4 t%d_depth = vec4(float(t%d_depth_raw.x >> 8) "
                            "/ 0xFFFFFF, 1.0, 0.0, 0.0);\n",
+                           i, i);
+    } else if (ps->state->tex_x8y24[i] && ps->opts.vulkan) {
+        /* in place: 24 bits (y) as the copy says, also for a border texel,
+         * which the view's swizzle may leave as the border colour is */
+        mstring_append_fmt(vars,
+                           "t%d_depth = vec4(t%d_depth.x, 1.0, 0.0, 0.0);\n",
                            i, i);
     }
 
@@ -1250,11 +1414,167 @@ static void psh_append_signed_g8b8(const struct PixelShader *ps, MString *vars,
     }
 }
 
+/* Signed channels of the other colour formats (signed_rgba): R/G/B/A as
+ * they are, B/G/R/A signs in bits 0..3 as for G8B8 */
+static const unsigned signed_rgba_bit[4] = { 4, 2, 1, 8 };
+
+static void psh_append_sign3_vec4(MString *vars, const char *name)
+{
+    mstring_append_fmt(vars,
+        "%s = vec4(sign3(%s.x), sign3(%s.y), sign3(%s.z), sign3(%s.w));\n",
+        name, name, name, name, name);
+}
+
+/* As psh_append_signed_g8b8_mips, on all four channels, and with clamp to
+ * the edge as well as wrap */
+static void psh_append_signed_rgba_mips(const struct PixelShader *ps,
+                                        MString *vars, int source,
+                                        unsigned signs)
+{
+    bool linear = signs & 16;
+    bool trilinear = signs & 64;
+    bool clamp_u = ps->state->signed_clamp & (1 << source);
+    bool clamp_v = ps->state->signed_clamp & (16 << source);
+    mstring_append_fmt(vars,
+        "vec2 sgCoord%d = pT%d.xy / %spT%d.w%s;\n",
+        source, source, ps->opts.vulkan ? "max(" : "(", source,
+        ps->opts.vulkan ? ", 1e-15)" : ")");
+    if (signs & 32) {
+        mstring_append_fmt(vars, "float sgLod%d = 0.0;\n", source);
+    } else {
+        mstring_append_fmt(vars,
+            "float sgLod%d = max(textureQueryLod(texSamp%d, sgCoord%d).x, 0.0);\n",
+            source, source, source);
+    }
+    for (int mip = 0; mip < (trilinear ? 2 : 1); mip++) {
+        mstring_append_fmt(vars,
+            "int sgLevel%d_%d = int(%s(sgLod%d));\n"
+            "vec2 sgSize%d_%d = vec2(textureSize(texSamp%d, sgLevel%d_%d));\n"
+            "vec2 sgPos%d_%d = sgCoord%d * sgSize%d_%d%s;\n"
+            "vec2 sgBase%d_%d = floor(sgPos%d_%d);\n",
+            source, mip, mip ? "ceil" : "floor", source,
+            source, mip, source, source, mip,
+            source, mip, source, source, mip, linear ? " - 0.5" : "",
+            source, mip, source, mip);
+        for (int tap = 0; tap < (linear ? 4 : 1); tap++) {
+            g_autofree gchar *u = g_strdup_printf(
+                clamp_u ? "clamp(sgBase%d_%d.x + %d.0, 0.0, sgSize%d_%d.x - 1.0)"
+                        : "mod(sgBase%d_%d.x + %d.0, sgSize%d_%d.x)",
+                source, mip, tap & 1, source, mip);
+            g_autofree gchar *v = g_strdup_printf(
+                clamp_v ? "clamp(sgBase%d_%d.y + %d.0, 0.0, sgSize%d_%d.y - 1.0)"
+                        : "mod(sgBase%d_%d.y + %d.0, sgSize%d_%d.y)",
+                source, mip, tap >> 1, source, mip);
+            g_autofree gchar *name =
+                g_strdup_printf("sgTap%d_%d_%d", source, mip, tap);
+            mstring_append_fmt(vars,
+                "vec4 %s = texelFetch(texSamp%d, ivec2(%s, %s), sgLevel%d_%d);\n",
+                name, source, u, v, source, mip);
+            psh_append_sign3_vec4(vars, name);
+        }
+        if (linear) {
+            mstring_append_fmt(vars,
+                "vec2 sgWeight%d_%d = fract(sgPos%d_%d);\n"
+                "vec4 sgMip%d_%d = mix(mix(sgTap%d_%d_0, sgTap%d_%d_1, sgWeight%d_%d.x), "
+                "mix(sgTap%d_%d_2, sgTap%d_%d_3, sgWeight%d_%d.x), sgWeight%d_%d.y);\n",
+                source, mip, source, mip, source, mip,
+                source, mip, source, mip, source, mip,
+                source, mip, source, mip, source, mip, source, mip);
+        }
+    }
+    const char *value = linear ? "sgMip" : "sgTap";
+    const char *suffix = linear ? "" : "_0";
+    if (trilinear) {
+        mstring_append_fmt(vars,
+            "vec4 signedT%d = mix(%s%d_0%s, %s%d_1%s, fract(sgLod%d));\n",
+            source, value, source, suffix, value, source, suffix, source);
+    } else {
+        mstring_append_fmt(vars, "vec4 signedT%d = %s%d_0%s;\n",
+                           source, value, source, suffix);
+    }
+}
+
+/* As psh_append_signed_g8b8, on the channels as they are */
+static void psh_append_signed_rgba(const struct PixelShader *ps,
+                                   MString *vars, int source)
+{
+    unsigned signs = ps->state->g8b8_signed[source];
+    if (!signs) {
+        return;
+    }
+    if ((signs & 128) && (signs & (16 | 64))) {
+        psh_append_signed_rgba_mips(ps, vars, source, signs);
+        return;
+    }
+    g_autofree gchar *point = g_strdup_printf("signedT%d", source);
+    mstring_append_fmt(vars, "vec4 %s = t%d;\n", point, source);
+    psh_append_sign3_vec4(vars, point);
+    if (!(signs & (16 | 64))) {
+        return;
+    }
+    if (ps->state->rect_tex[source]) {
+        mstring_append_fmt(vars,
+            "vec2 sgCoord%d = norm%d(pT%d.xy / %spT%d.w%s);\n",
+            source, source, source, ps->opts.vulkan ? "max(" : "(", source,
+            ps->opts.vulkan ? ", 1e-15)" : ")");
+    } else {
+        mstring_append_fmt(vars,
+            "vec2 sgCoord%d = pT%d.xy / %spT%d.w%s;\n",
+            source, source, ps->opts.vulkan ? "max(" : "(", source,
+            ps->opts.vulkan ? ", 1e-15)" : ")");
+    }
+    mstring_append_fmt(vars,
+        "vec2 sgFrac%d = fract(sgCoord%d * vec2(textureSize(texSamp%d, 0)) - 0.5);\n",
+        source, source, source);
+    if (signs & 64) {
+        mstring_append_fmt(vars,
+            "bool sgLinear%d = textureQueryLod(texSamp%d, sgCoord%d).y %s 0.0;\n",
+            source, source, source, signs & 16 ? ">" : "<=");
+    }
+    for (int c = 0; c < 4; c++) {
+        if (!(signs & signed_rgba_bit[c])) {
+            continue;
+        }
+        g_autofree gchar *taps = g_strdup_printf("sgTaps%d_%d", source, c);
+        mstring_append_fmt(vars,
+            "vec4 %s = textureGather(texSamp%d, sgCoord%d, %d);\n",
+            taps, source, source, c);
+        psh_append_sign3_vec4(vars, taps);
+        /* Gather order: lower-left, lower-right, upper-right, upper-left. */
+        g_autofree gchar *destination = signs & 64 ?
+            g_strdup_printf("float sgFiltered%d_%d", source, c) :
+            g_strdup_printf("signedT%d.%c", source, "xyzw"[c]);
+        mstring_append_fmt(vars,
+            "%s = mix(mix(%s.w, %s.z, sgFrac%d.x), "
+            "mix(%s.x, %s.y, sgFrac%d.x), sgFrac%d.y);\n",
+            destination, taps, taps, source, taps, taps, source, source);
+        if (signs & 64) {
+            mstring_append_fmt(vars,
+                "signedT%d.%c = sgLinear%d ? sgFiltered%d_%d : signedT%d.%c;\n",
+                source, "xyzw"[c], source, source, c, source, "xyzw"[c]);
+        }
+    }
+}
+
 static void psh_append_signed_bump(const struct PixelShader *ps, MString *vars,
                                    int stage, const char *target)
 {
     int source = ps->input_tex[stage];
     unsigned signs = ps->state->g8b8_signed[source];
+    /* The other formats: du (B) and dv (G) as decoded before filtering
+     * (signedT), not the filtered value's sign (NNshi: Gunvalkyrie,
+     * Crimson Skies) */
+    if (ps->state->signed_rgba & (1 << source)) {
+        if (signs & 1) {
+            mstring_append_fmt(vars, "%s%d.x = signedT%d.z;\n", target, stage,
+                               source);
+        }
+        if (signs & 2) {
+            mstring_append_fmt(vars, "%s%d.y = signedT%d.y;\n", target, stage,
+                               source);
+        }
+        return;
+    }
     for (int axis = 0; axis < 2; axis++) {
         if (signs & (1u << axis)) {
             mstring_append_fmt(vars, "%s%d.%c = signedGB%d.%c;\n",
@@ -1598,12 +1918,39 @@ static MString* psh_convert(struct PixelShader *ps)
                              * edge (VC3 decor lightmaps). Clamping the
                              * divisor to a positive minimum reproduces
                              * exactly that. */
-                            mstring_append_fmt(
-                                vars,
-                                "vec3 tp%d = %s(pT%d.xyw);\n"
-                                "vec4 t%d = texture(texSamp%d,"
-                                " tp%d.xy / max(tp%d.z, 1e-15));\n",
-                                i, tex_remap, i, i, i, i, i);
+                            /* Native 2D Sampling: the same test as for
+                             * clampTex's definition below (a render target
+                             * has none) */
+                            if (ps->state->zeta_y16 & (1 << i)) {
+                                mstring_append_fmt(
+                                    vars,
+                                    "vec3 tp%d = %s(pT%d.xyw);\n"
+                                    "vec4 t%d = y16Tex%d("
+                                    "tp%d.xy / max(tp%d.z, 1e-15));\n",
+                                    i, tex_remap, i, i, i, i, i);
+                            } else if (ps->state->clamp_tex_scale &&
+                                !(ps->state->clamp_tex_rt & (1 << i))) {
+                                mstring_append_fmt(
+                                    vars,
+                                    "vec3 tp%d = %s(pT%d.xyw);\n"
+                                    "vec4 t%d = clampTex%d("
+                                    "tp%d.xy / max(tp%d.z, 1e-15));\n",
+                                    i, tex_remap, i, i, i, i, i);
+                            } else if (ps->state->zeta_pick & (1 << i)) {
+                                mstring_append_fmt(
+                                    vars,
+                                    "vec3 tp%d = %s(pT%d.xyw);\n"
+                                    "vec4 t%d = zpickTex%d("
+                                    "tp%d.xy / max(tp%d.z, 1e-15));\n",
+                                    i, tex_remap, i, i, i, i, i);
+                            } else {
+                                mstring_append_fmt(
+                                    vars,
+                                    "vec3 tp%d = %s(pT%d.xyw);\n"
+                                    "vec4 t%d = texture(texSamp%d,"
+                                    " tp%d.xy / max(tp%d.z, 1e-15));\n",
+                                    i, tex_remap, i, i, i, i, i);
+                            }
                         }
                     } else if (ps->state->dim_tex[i] == 3) {
                         mstring_append_fmt(vars, "vec4 t%d = textureProj(texSamp%d, vec4(pT%d.xy, 0.0, pT%d.w));\n",
@@ -1844,6 +2191,157 @@ static MString* psh_convert(struct PixelShader *ps)
             }
             mstring_append_fmt(preflight, "uniform %s texSamp%d;\n", sampler_type, i);
 
+            /* Native 2D Sampling: above 1x, an unrotated draw without
+             * perspective (its three corners at one w: UI, menus, text,
+             * full-screen images) takes its texture coordinate at the centre
+             * of the native (1x) pixel, so it picks the texels 1x picks:
+             * read at every fine pixel, a point-sampled draw whose 1x
+             * centres sit on texel edges showed the texel beside it in half
+             * of each 1x pixel (KOTOR's menu text moved half a pixel), and
+             * neighbours in an atlas or the far side of a repeating texture
+             * bled into the edges (Splinter Cell's icons, DW3's stripes).
+             * - The 1x centre's coordinate is rounded to 1/8192 of a texel,
+             *   as 1x computes it, and a point-sampled read takes the texel
+             *   it falls in, an exact texel edge the one after it (floor at
+             *   1x), nudged by 1/16384 so the host's nearest rounding
+             *   cannot tie: Gunvalkyrie's HUD and Onimusha's transitions
+             *   have corners exactly on texel edges (1x shows the texel
+             *   after), KOTOR's glyphs 1/4096 before one (1x shows the
+             *   texel before) (NNshi's captures).
+             * - A filtered read (bit 4 + n of clamp_tex_rt) takes the 1x
+             *   centre through the game's own sampler, unbiased: bilinear
+             *   1:1 draws on texel edges blend two texels at 1x (Onimusha's
+             *   "hard disk"), and a bias blended in a transparent row's
+             *   neighbour (a line above Onimusha's "o").
+             * - The read stays inside the texels the triangle spans (tlo,
+             *   thi): fine pixels just inside a bottom or right edge on a
+             *   1x centre took the next glyph in KOTOR's atlas.
+             * - A draw at one texel per 1x pixel ("one") reads the centre of
+             *   that texel; a scaled one reads at the 1x centre with the 1x
+             *   gradients, the 1x picture scaled up.
+             * Render targets, projected, cube, 3D, shadow and convolution
+             * reads are left
+             * alone. Tried on the texture-upscale branch and dropped:
+             * coarser rounding with a tie bias, blending four 1x reads,
+             * leaving out mipmapped textures (NNshi's tests). */
+            /* Scaled depth (PshState.zeta_pick): a point-sampled
+             * depth buffer at the internal resolution, read one texel per
+             * pixel, is read half a native pixel further on. Its coordinate
+             * follows D3D's convention, which puts a 1x pixel's centre on
+             * the edge of its texel; at Nx that edge lies N/2 fine texels
+             * before the fine pixel's own one, and at depth edges the
+             * fine pixels read their neighbours' depth (outlines). */
+            /* A 32-bit depth buffer read as a Y16 image twice its width
+             * (zeta_y16): each depth pixel is two 16-bit halves side by
+             * side, so at Nx the halves of neighbouring fine pixels
+             * interleave and no single coordinate picks the half a 1x read
+             * takes for all the fine pixels it covers (Midtown Madness 3's
+             * stripes and dotted lines). The half and the 1x depth pixel come
+             * from the coordinate of the fragment's 1x pixel centre, as the
+             * game reads it at 1x; the fine depth pixel inside it from the
+             * fragment's place in its 1x pixel, so each fine pixel reads its
+             * own depth. Point read, clamped to the image. */
+            if ((ps->state->zeta_y16 & (1 << i)) &&
+                ps->tex_modes[i] == PS_TEXTUREMODES_PROJECT2D) {
+                mstring_append_fmt(preflight,
+                    "vec4 y16Tex%d(vec2 uv) {\n"
+                    "    ivec2 fsz = textureSize(texSamp%d, 0);\n"
+                    "    ivec2 n = max(surfaceScale, ivec2(1));\n"
+                    "    vec2 s = vec2(n);\n"
+                    "    vec2 t = uv * vec2(fsz) / s;\n"
+                    "    vec2 dx = dFdx(t), dy = dFdy(t);\n"
+                    "    vec2 cell = floor(gl_FragCoord.xy / s);\n"
+                    "    vec2 d = (cell + 0.5) * s - gl_FragCoord.xy;\n"
+                    "    vec2 tc = t + dx * d.x + dy * d.y;\n"
+                    "    ivec2 k = clamp(ivec2(floor(tc)), ivec2(0),\n"
+                    "                    fsz / n - ivec2(1));\n"
+                    "    ivec2 j = clamp(ivec2(floor(gl_FragCoord.xy - cell * s)),\n"
+                    "                    ivec2(0), n - ivec2(1));\n"
+                    "    if (dx.x < 0.0) j.x = n.x - 1 - j.x;\n"
+                    "    if (dy.y < 0.0) j.y = n.y - 1 - j.y;\n"
+                    "    ivec2 f = ivec2(2 * ((k.x >> 1) * n.x + j.x) + (k.x & 1),\n"
+                    "                    k.y * n.y + j.y);\n"
+                    "    return texelFetch(texSamp%d, clamp(f, ivec2(0), fsz - ivec2(1)), 0);\n"
+                    "}\n",
+                    i, i, i);
+            }
+            if ((ps->state->zeta_pick & (1 << i)) &&
+                ps->tex_modes[i] == PS_TEXTUREMODES_PROJECT2D) {
+                mstring_append_fmt(preflight,
+                    "vec4 zpickTex%d(vec2 uv) {\n"
+                    "    vec2 sz = vec2(textureSize(texSamp%d, 0));\n"
+                    "    vec2 t = uv * sz, dx = dFdx(t), dy = dFdy(t);\n"
+                    "    bool one = abs(length(dx) - 1.0) < 0.01 &&\n"
+                    "               abs(length(dy) - 1.0) < 0.01 &&\n"
+                    "               min(abs(dx.x), abs(dx.y)) < 0.01 &&\n"
+                    "               min(abs(dy.x), abs(dy.y)) < 0.01;\n"
+                    "    if (one) {\n"
+                    "        vec2 h = 0.5 * vec2(surfaceScale);\n"
+                    "        t += dx * h.x + dy * h.y;\n"
+                    "    }\n"
+                    "    return texture(texSamp%d, t / sz);\n"
+                    "}\n",
+                    i, i, i);
+            }
+            if (ps->state->clamp_tex_scale &&
+                !(ps->state->clamp_tex_rt & (1 << i)) &&
+                ps->tex_modes[i] == PS_TEXTUREMODES_PROJECT2D &&
+                !ps->state->shadow_map[i] && ps->state->dim_tex[i] == 2 &&
+                !ps->state->tex_cubemap[i] &&
+                ps->state->conv_tex[i] != CONVOLUTION_FILTER_GAUSSIAN &&
+                ps->state->conv_tex[i] != CONVOLUTION_FILTER_QUINCUNX) {
+                const char *bias =
+                    (ps->state->clamp_tex_rt & (1 << (4 + i))) ?
+                        "" : "+ 1.0 / 16384.0";
+                mstring_append_fmt(preflight,
+                    "vec4 clampTex%d(vec2 uv) {\n"
+                    "    vec2 sz = vec2(textureSize(texSamp%d, 0));\n"
+                    "    vec2 t = uv * sz, dx = dFdx(t), dy = dFdy(t);\n"
+                    "    float s = 1.0 / %d.0, e = 0.01 * s;\n"
+                    "    bool one = abs(length(dx) - s) < e &&\n"
+                    "               abs(length(dy) - s) < e &&\n"
+                    "               min(abs(dx.x), abs(dx.y)) < e &&\n"
+                    "               min(abs(dy.x), abs(dy.y)) < e;\n",
+                    i, i, ps->state->clamp_tex_scale);
+                mstring_append_fmt(preflight,
+                    "    vec2 ax = abs(dx), ay = abs(dy);\n"
+                    "    bool axis = min(ax.x, ax.y) <= 1e-3 * max(ax.x, ax.y) &&\n"
+                    "                min(ay.x, ay.y) <= 1e-3 * max(ay.x, ay.y);\n"
+                    "    bool flat2d = vtxPos0.w == vtxPos1.w && vtxPos1.w == vtxPos2.w;\n"
+                    "    vec2 gx = dFdx(uv), gy = dFdy(uv);\n"
+                    "    vec2 tlo = vec2(-1e9), thi = vec2(1e9);\n"
+                    "    if (axis && flat2d) {\n"
+                    "        vec2 e0 = vtxPos0.xy / s - gl_FragCoord.xy;\n"
+                    "        vec2 e1 = vtxPos1.xy / s - gl_FragCoord.xy;\n"
+                    "        vec2 e2 = vtxPos2.xy / s - gl_FragCoord.xy;\n"
+                    "        vec2 t0 = t + dx * e0.x + dy * e0.y;\n"
+                    "        vec2 t1 = t + dx * e1.x + dy * e1.y;\n"
+                    "        vec2 t2 = t + dx * e2.x + dy * e2.y;\n"
+                    "        tlo = min(min(t0, t1), t2);\n"
+                    "        thi = max(max(t0, t1), t2);\n"
+                    "        vec2 o = (floor(gl_FragCoord.xy * s) + 0.5) / s - gl_FragCoord.xy;\n"
+                    "        t = round((t + dx * o.x + dy * o.y) * %s) / %s %s;\n"
+                    "        if (one) {\n"
+                    "            vec2 blo = floor(tlo + 1.0 / 64.0);\n"
+                    "            vec2 bhi = max(ceil(thi - 1.0 / 64.0), blo + 1.0);\n"
+                    "            return textureGrad(texSamp%d, clamp(t, blo + 1.0 / 128.0,\n"
+                    "                bhi - 1.0 / 128.0) / sz, gx / s, gy / s);\n"
+                    "        }\n"
+                    "        if (!one) {\n"
+                    "            return textureGrad(texSamp%d, t / sz, gx / s, gy / s);\n"
+                    "        }\n"
+                    "    }\n",
+                    "8192.0", "8192.0", bias, i, i);
+                mstring_append_fmt(preflight,
+                    "    vec2 f = floor(t), fc = clamp(f, vec2(0.0), sz - 1.0);\n"
+                    "    vec2 flo = floor(tlo + 1.0 / 64.0);\n"
+                    "    f = clamp(f, flo, max(ceil(thi - 1.0 / 64.0) - 1.0, flo));\n"
+                    "    vec2 c = one ? (f + 0.5) / sz : uv;\n"
+                    "    return textureGrad(texSamp%d, c, dFdx(uv), dFdy(uv));\n"
+                    "}\n",
+                    i);
+            }
+
             /* As this means a texture fetch does happen, do alphakill */
             if (ps->state->alpha_dynamic) {
                 mstring_append_fmt(vars,
@@ -1906,12 +2404,26 @@ static MString* psh_convert(struct PixelShader *ps)
                 "}\n",
                 i, i);
             }
-            psh_append_signed_g8b8(ps, vars, i);
+            if (ps->state->signed_rgba & (1 << i)) {
+                psh_append_signed_rgba(ps, vars, i);
+            } else {
+                psh_append_signed_g8b8(ps, vars, i);
+            }
         }
     }
 
     for (int unit = 0; unit < 4; unit++) {
         unsigned signs = ps->state->g8b8_signed[unit];
+        if (ps->state->signed_rgba & (1 << unit)) {
+            for (int c = 0; c < 4; c++) {
+                if (signs & signed_rgba_bit[c]) {
+                    mstring_append_fmt(vars,
+                        "t%d.%c = clamp(signedT%d.%c, -1.0, 1.0);\n",
+                        unit, "rgba"[c], unit, "xyzw"[c]);
+                }
+            }
+            continue;
+        }
         for (int component = 0; component < 4; component++) {
             unsigned bit = component == 0 ? 4 : component == 1 ? 2 :
                            component == 2 ? 1 : 8;
@@ -1990,6 +2502,30 @@ static MString* psh_convert(struct PixelShader *ps)
      * 16777215.0, only multiply by 1.0/16777215.0 which gives different results
      * due to rounding.)
      */
+
+    /* Signed blending: the source's bytes are two's complement (0x80..0xFF
+     * are -1..-1/128 of full scale), added to or subtracted from the target
+     * as it is, then clamped; checked against the hardware's captures of
+     * nxdk_pgraph_tests Blend_tests spot_1_SADD and spot_1_SREVSUB by XCode32
+     * (xemu-project/xemu#996). Midnight Club 3 builds its headlights so. */
+    if (ps->state->signed_blend) {
+        if (ps->opts.vulkan) {
+            mstring_append_fmt(preflight,
+                               "layout(binding = %d) uniform sampler2D blendDest;\n",
+                               ps->opts.tex_binding + 4);
+        } else {
+            mstring_append(preflight, "uniform sampler2D blendDest;\n");
+        }
+        mstring_append_fmt(
+            ps->code,
+            "{\n"
+            "    vec4 dst = texelFetch(blendDest, ivec2(gl_FragCoord.xy), 0);\n"
+            "    vec4 b = round(clamp(fragColor, 0.0, 1.0) * 255.0);\n"
+            "    vec4 s = (b - 256.0 * step(128.0, b)) / 127.0;\n"
+            "    fragColor = clamp(dst %s s, 0.0, 1.0);\n"
+            "}\n",
+            ps->state->signed_blend == 6 ? "+" : "-");
+    }
 
     switch (ps->state->depth_format) {
     case DEPTH_FORMAT_D16:

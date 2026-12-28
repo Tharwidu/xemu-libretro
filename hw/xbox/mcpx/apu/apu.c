@@ -472,9 +472,9 @@ static void mcpx_apu_exitfn(PCIDevice *dev)
     qatomic_set(&d->exiting, true);
     qemu_cond_signal(&d->cond);
     qemu_mutex_unlock(&d->lock);
-    bql_lock();
 
     qemu_thread_join(&d->apu_thread);
+    bql_lock();
     mcpx_apu_vp_finalize(d);
     mcpx_apu_monitor_finalize(d);
 }
@@ -578,6 +578,20 @@ const VMStateDescription vmstate_vp_ssl_data = {
     }
 };
 
+/* Which of the eight frames between two runs of the EP is next: the GP's
+ * place in the ring the EP reads is in its own state, and after a load the
+ * two have to be as far apart as they were. (As in xemu-project/xemu#3047,
+ * so the name is the same; a state without it loads as before.) */
+static const VMStateDescription vmstate_mcpx_apu_frame_div = {
+    .name = "mcpx-apu/frame-div",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (VMStateField[]) {
+        VMSTATE_INT32(ep_frame_div, MCPXAPUState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_mcpx_apu = {
     .name = "mcpx-apu",
     .version_id = 1,
@@ -603,6 +617,10 @@ static const VMStateDescription vmstate_mcpx_apu = {
         VMSTATE_UINT64_ARRAY(vp.voice_locked, MCPXAPUState, 4),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_mcpx_apu_frame_div,
+        NULL
+    }
 };
 
 static void mcpx_apu_class_init(ObjectClass *klass, const void *data)

@@ -443,6 +443,9 @@ static bool select_physical_device(PGRAPHState *pg, Error **errp)
     vkGetPhysicalDeviceProperties(r->physical_device, &r->device_props);
     xemu_settings_set_string(&g_config.display.vulkan.preferred_physical_device,
                              r->device_props.deviceName);
+    r->max_1d_compute_group_size =
+        MIN(r->device_props.limits.maxComputeWorkGroupSize[0],
+            r->device_props.limits.maxComputeWorkGroupInvocations);
     r->vk_api_version = MIN(r->vk_api_version, r->device_props.apiVersion);
 
     fprintf(stderr,
@@ -512,12 +515,15 @@ static bool create_logical_device(PGRAPHState *pg, Error **errp)
         F(depthClamp, true),
         F(fillModeNonSolid, true),
         F(geometryShader, true),
+        F(logicOp, true),
         F(occlusionQueryPrecise, true),
         /* Cost-model fragment counts, optional: without it none are billed. */
         F(pipelineStatisticsQuery, false),
         F(samplerAnisotropy, false),
         F(shaderClipDistance, true),
-        F(shaderTessellationAndGeometryPointSize, true),
+        /* Optional: Adreno's driver lacks it; geometry shaders then leave
+         * the point size alone (GenGeomGlslOptions.no_point_size). */
+        F(shaderTessellationAndGeometryPointSize, false),
         F(wideLines, false),
         #undef F
         // clang-format on
@@ -584,6 +590,9 @@ static bool create_logical_device(PGRAPHState *pg, Error **errp)
     };
     vkGetPhysicalDeviceFeatures2(r->physical_device, &features2_query);
     r->shader_demote = query_v13 && v13_query.shaderDemoteToHelperInvocation;
+    /* A pipeline asked to fail rather than compile: what the pipeline cache
+     * already holds is built in line (draw.c, async_get_lib). */
+    r->cache_control = query_v13 && v13_query.pipelineCreationCacheControl;
     pgraph_vk_spirv_1_6 = r->shader_demote;
     /* Host query reset (core 1.2): a reset recorded in a command buffer acts
      * only when the GPU runs it; a read before then gets the old result. */
@@ -652,10 +661,11 @@ static bool create_logical_device(PGRAPHState *pg, Error **errp)
     }
 
     VkPhysicalDeviceVulkan13Features v13_features;
-    if (r->shader_demote) {
+    if (r->shader_demote || r->cache_control) {
         v13_features = (VkPhysicalDeviceVulkan13Features){
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-            .shaderDemoteToHelperInvocation = VK_TRUE,
+            .shaderDemoteToHelperInvocation = r->shader_demote,
+            .pipelineCreationCacheControl = r->cache_control,
             .pNext = next_struct,
         };
         next_struct = &v13_features;
@@ -773,6 +783,9 @@ static bool adopt_frontend_device(PGRAPHState *pg, Error **errp)
 
     r->physical_device = s->gpu;
     vkGetPhysicalDeviceProperties(r->physical_device, &r->device_props);
+    r->max_1d_compute_group_size =
+        MIN(r->device_props.limits.maxComputeWorkGroupSize[0],
+            r->device_props.limits.maxComputeWorkGroupInvocations);
     r->vk_api_version = MIN(s->api_version, r->device_props.apiVersion);
     if (r->vk_api_version < VK_API_VERSION_1_1) {
         error_setg(errp, "Vulkan 1.1 or higher is required");
@@ -780,6 +793,12 @@ static bool adopt_frontend_device(PGRAPHState *pg, Error **errp)
     }
 
     r->device = s->device;
+    /*
+     * The device's own entry points: after volkLoadInstance alone every
+     * device call (each vkCmd* of a frame) went through the loader's
+     * dispatch trampoline. Set before the renderer's workers start.
+     */
+    volkLoadDevice(r->device);
     r->queue = s->queue;
     r->enabled_physical_device_features = s->features;
     r->debug_utils_extension_enabled = false;
@@ -793,6 +812,7 @@ static bool adopt_frontend_device(PGRAPHState *pg, Error **errp)
         s->pipeline_library;
     r->host_query_reset = s->host_query_reset;
     r->shader_demote = s->shader_demote;
+    r->cache_control = s->cache_control;
     pgraph_vk_spirv_1_6 = r->shader_demote;
 
     fprintf(stderr,

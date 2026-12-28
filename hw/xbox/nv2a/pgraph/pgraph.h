@@ -36,6 +36,8 @@
 #include "vsh_regs.h"
 #include "writeback.h"
 
+typedef struct Nv2aVshProgram_ Nv2aVshProgram;
+
 typedef struct NV2AState NV2AState;
 typedef struct PGRAPHNullState PGRAPHNullState;
 typedef struct PGRAPHGLState PGRAPHGLState;
@@ -175,6 +177,11 @@ typedef struct PGRAPHRenderer {
     } ops;
 } PGRAPHRenderer;
 
+typedef struct PGRAPHSavedTarget {
+    uint64_t addr;
+    uint32_t pitch, width, height;
+} PGRAPHSavedTarget;
+
 typedef struct PGRAPHState {
     QemuMutex lock;
     QemuMutex renderer_lock;
@@ -224,6 +231,18 @@ typedef struct PGRAPHState {
     /* NV097_SET_TWO_SIDE_LIGHT_EN (0x17C4): hardware register mapping
      * unknown, tracked as state like texture_matrix_enable. */
     bool two_side_light_en;
+
+    /* The color targets' sizes for the save being written (render thread,
+     * cleared once it is written), and on a load those of the snapshot: a
+     * target is sized by the clip of the draw that creates it, so after a
+     * load the first draw, often clipped to the picture inside a
+     * letterboxed frame, would create a smaller target than the game had
+     * (LotR: 608x464 instead of 640x480). A target recreated at the same
+     * place takes its saved size once, unless that size would reach over
+     * the depth buffer. */
+#define PGRAPH_SAVED_TARGETS 16
+    PGRAPHSavedTarget saved_target[PGRAPH_SAVED_TARGETS];
+    uint32_t saved_target_count;
     /* NV097_SET_LINE_WIDTH (0x0380): hardware register mapping unknown,
      * tracked as state. Units are 1/8 pixel:
      * D3DDevice_SetRenderState_LineWidth emits
@@ -241,6 +260,19 @@ typedef struct PGRAPHState {
     uint32_t vertex_state_shader_v0[4];
     uint32_t program_data[NV2A_MAX_TRANSFORM_PROGRAM_LENGTH][VSH_TOKEN_SIZE];
     bool program_data_dirty;
+    float vsh_carry_fog[4];
+    bool vsh_carry_cache_dirty;
+    Nv2aVshProgram *vsh_carry_cached_programs[NV2A_MAX_TRANSFORM_PROGRAM_LENGTH];
+    /* Whether the program at each start writes oFog, scanned from its words
+     * and valid while its generation is vsh_carry_scan_gen (bumped by any
+     * program upload) */
+    uint32_t vsh_carry_scan_gen;
+    uint32_t vsh_carry_scanned_gen[NV2A_MAX_TRANSFORM_PROGRAM_LENGTH];
+    bool vsh_carry_writes_fog[NV2A_MAX_TRANSFORM_PROGRAM_LENGTH];
+    /* The frame (frame_time) of the last draw that reads the carried fog;
+     * vsh_carry_reader_seen false until there was one */
+    int vsh_carry_reader_frame;
+    bool vsh_carry_reader_seen;
 
     uint32_t vsh_constants[NV2A_VERTEXSHADER_CONSTANTS][4];
     bool vsh_constants_dirty[NV2A_VERTEXSHADER_CONSTANTS];
@@ -335,7 +367,35 @@ typedef struct PGRAPHState {
     } renderer_switch_phase;
     QemuEvent renderer_switch_complete;
 
+    /* The scale of the render target being drawn (Vulkan: the bound
+     * target's own scale, see surface_scale_base) */
     unsigned int surface_scale_factor;
+    /* Native 2D Sampling: bit n, texture unit n of the next draw reads a
+     * render target, at any scale (set by the renderer with its textures,
+     * before the shaders) */
+    uint8_t tex_units_rt;
+    /* Scaled depth: bit n, texture unit n of the next draw is a
+     * depth buffer at the internal resolution (vk/texture.c) */
+    uint8_t tex_units_zeta;
+    /* bit n, texture unit n of the next draw is a depth buffer at the
+     * internal resolution read as a Y16 image twice its width (vk/texture.c,
+     * zeta_y16_view) */
+    uint8_t tex_units_y16;
+    uint8_t tex_units_zdirect; /* units sampling a depth buffer in place (vk) */
+    /* Vulkan: the configured internal resolution, and the size up to which
+     * a render target (its larger side) is drawn at 1x instead (0 = off) */
+    unsigned int surface_scale_base;
+    unsigned int surface_scale_threshold;
+    /* Vulkan, overlay: the larger side of the frame last shown (0 =
+     * none yet) */
+    unsigned int display_fb_size, display_fb_w, display_fb_h;
+    /* ... and the frame the game draws before it is scaled to that one:
+     * the largest render target sampled as a texture while drawing into
+     * the shown frame (R: Racing Evolution draws 512x448 and scales it to
+     * 640x480), its width << 16 | height; scene_src_frame collects it over
+     * the current frame, scene_src_age counts frames without one */
+    hwaddr display_fb_addr;
+    unsigned int scene_src, scene_src_frame, scene_src_age;
     uint8_t *scale_buf;
 
     PGRAPHWritebackState writeback;
@@ -435,11 +495,30 @@ static inline bool pgraph_is_texture_stage_active(PGRAPHState *pg, unsigned int 
     return mode != 0 && mode != 4;// && mode != 0x11 && mode != 0x0a && mode != 0x09 && mode != 5;
 }
 
+#ifdef LIBRETRO
+/* Inactive texture stages not bound: always on (ui/libretro.c) */
+extern int xemu_libretro_skip_inactive_stages;
+/* Only the drawn vertices repacked: always on (ui/libretro.c, vk/draw.c) */
+extern int xemu_libretro_remap_range;
+/* Debug > Fog Carryover (ui/libretro.c, vertex.c) */
+extern int xemu_libretro_fog_carry;
+#else
+static int xemu_libretro_skip_inactive_stages;
+static int xemu_libretro_remap_range = 1;
+static int xemu_libretro_fog_carry = 1;
+#endif
+
 static inline bool pgraph_is_texture_enabled(PGRAPHState *pg, int texture_idx)
 {
     uint32_t ctl_0 = pgraph_reg_r(pg, NV_PGRAPH_TEXCTL0_0 + texture_idx*4);
-    return // pgraph_is_texture_stage_active(pg, texture_idx) &&
-                       GET_MASK(ctl_0, NV_PGRAPH_TEXCTL0_0_ENABLE);
+    /* xemu#3193: a stage the pixel shader has switched off is not bound
+     * (as before the Vulkan renderer); binding it could download a texture
+     * that overlaps a fresh render target and wait for the GPU, which Carve
+     * did ~1400 times a frame (xemu#2302). Debug option, off by default:
+     * off, every enabled stage is bound as before (NNshi) */
+    return (!qatomic_read(&xemu_libretro_skip_inactive_stages) ||
+            pgraph_is_texture_stage_active(pg, texture_idx)) &&
+           GET_MASK(ctl_0, NV_PGRAPH_TEXCTL0_0_ENABLE);
 }
 
 static inline bool pgraph_is_texture_format_compressed(PGRAPHState *pg, int color_format)
@@ -521,6 +600,9 @@ void pgraph_update_inline_value(VertexAttribute *attr, const uint8_t *data);
 void pgraph_get_inline_values(PGRAPHState *pg, uint16_t attrs,
                                float values[NV2A_VERTEXSHADER_ATTRIBUTES][4],
                                int *count);
+void pgraph_vsh_carryover_reset(PGRAPHState *pg);
+void pgraph_vsh_carryover_invalidate_cache(PGRAPHState *pg);
+void pgraph_vsh_carryover_update(PGRAPHState *pg);
 
 /* RDI */
 uint32_t pgraph_rdi_read(PGRAPHState *pg, unsigned int select,

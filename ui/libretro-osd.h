@@ -1,5 +1,5 @@
 /*
- * Performance Overlay (NNshi): the game's frames per second (FPS) and the
+ * Profiler (F10) (NNshi): the game's frames per second (FPS) and the
  * rate its render time allows (GPU; the MSPF of standalone xemu's video
  * debug overlay), drawn in the top left
  * corner of the picture handed to the frontend. hw/xbox/nv2a/pgraph/profile.c
@@ -33,9 +33,18 @@ extern unsigned int xemu_libretro_osd_guest_fps100;
  * work (not for a flip's vblank or for reports); the third line */
 extern unsigned int xemu_libretro_osd_idle100;
 
+/* The frame the game shows, its width << 16 | height (Vulkan display,
+ * taken every 20 frames); the last line, as "640x480" */
+extern unsigned int xemu_libretro_osd_fb;
+
+/* The game's draw calls per frame, the average of the last 20 frames, rounded
+ * (NNshi); the line after NV2A IDLE */
+extern unsigned int xemu_libretro_osd_draws;
+
 /* One guest frame's render time, in microseconds: from the flip of the frame
- * before to this frame's FLIP_STALL, where it starts to wait for the vblank */
-void xemu_libretro_osd_frame(int64_t render_us);
+ * before to this frame's FLIP_STALL, where it starts to wait for the vblank,
+ * and its draw calls */
+void xemu_libretro_osd_frame(int64_t render_us, unsigned int draws);
 
 /* One rectangle of the text, in pixels from the picture's top left corner:
  * white, or black for the outline */
@@ -43,7 +52,7 @@ typedef void (*XemuLibretroOsdRect)(void *ctx, int x, int y, int w, int h,
                                     bool white);
 
 /* Digits, the point, the colon, the percent sign and the labels' letters
- * (A, D, E, F, G, I, L, N, P, S, U, V), 3x5 cells, a row's bits from the
+ * (A, D, E, F, G, I, L, N, P, R, S, U, V, W), 3x5 cells, a row's bits from the
  * left */
 static inline const uint8_t *xemu_libretro_osd_glyph(char c)
 {
@@ -60,7 +69,10 @@ static inline const uint8_t *xemu_libretro_osd_glyph(char c)
     static const uint8_t letter_l[5] = { 4, 4, 4, 4, 7 };
     static const uint8_t letter_n[5] = { 5, 7, 7, 5, 5 };
     static const uint8_t letter_v[5] = { 5, 5, 5, 5, 2 };
+    static const uint8_t letter_r[5] = { 6, 5, 6, 5, 5 };
+    static const uint8_t letter_w[5] = { 5, 5, 7, 7, 5 };
     static const uint8_t percent[5] = { 5, 1, 2, 4, 5 };
+    static const uint8_t letter_x[5] = { 0, 5, 2, 5, 0 };
     switch (c) {
     case ':': return colon;
     case '%': return percent;
@@ -74,8 +86,11 @@ static inline const uint8_t *xemu_libretro_osd_glyph(char c)
     case 'F': return letter_f;
     case 'G': return letter_g;
     case 'P': return letter_p;
+    case 'R': return letter_r;
     case 'S': return letter_s;
+    case 'W': return letter_w;
     case 'U': return letter_u;
+    case 'x': return letter_x;
     }
     static const uint8_t digits[10][5] = {
         { 7, 5, 5, 5, 7 }, { 2, 6, 2, 2, 7 }, { 7, 1, 7, 4, 7 },
@@ -93,9 +108,10 @@ static inline const uint8_t *xemu_libretro_osd_glyph(char c)
 /* The text's rectangles for one pass: 0 is the black outline, 1 the white
  * cells over it (the caller orders the second after the first). A cell is a
  * 200th of the picture's height, 2 to 10 pixels; the largest rectangle is a
- * row of three cells with its outline, 36x16 pixels. Three lines: FPS, the
- * game's flips per second, GPU, the rate from the render time, and NV2A
- * IDLE, the share of time the GPU thread waited for work. */
+ * row of three cells with its outline, 36x16 pixels. Lines: FPS, the
+ * game's flips per second, GPU, the rate from the render time, NV2A IDLE,
+ * the share of time the GPU thread waited for work, DRAW, the draw calls per
+ * frame, and the frame's size. */
 static inline void xemu_libretro_osd_draw(int height, int pass,
                                           XemuLibretroOsdRect rect, void *ctx)
 {
@@ -108,7 +124,11 @@ static inline void xemu_libretro_osd_draw(int height, int pass,
         __atomic_load_n(&xemu_libretro_osd_guest_fps100, __ATOMIC_RELAXED);
     const unsigned int idle100 =
         __atomic_load_n(&xemu_libretro_osd_idle100, __ATOMIC_RELAXED);
-    char buf[3][24];
+    const unsigned int fb =
+        __atomic_load_n(&xemu_libretro_osd_fb, __ATOMIC_RELAXED);
+    const unsigned int draws =
+        __atomic_load_n(&xemu_libretro_osd_draws, __ATOMIC_RELAXED);
+    char buf[5][24];
     /* FPS: the game's flips per second (standalone xemu's FPS); GPU: the
      * rate its render time allows (standalone's MSPF) */
     snprintf(buf[0], sizeof(buf[0]), "FPS: %u.%02u", guest100 / 100,
@@ -117,10 +137,13 @@ static inline void xemu_libretro_osd_draw(int height, int pass,
              fps100 % 100);
     snprintf(buf[2], sizeof(buf[2]), "NV2A IDLE: %u.%u%%", idle100 / 100,
              idle100 % 100 / 10);
+    const int lines = fb ? 5 : 4;
+    snprintf(buf[3], sizeof(buf[3]), "DRAW: %u", draws);
+    snprintf(buf[4], sizeof(buf[4]), "%ux%u", fb >> 16, fb & 0xffff);
     int s = height / 200;
     s = s < 2 ? 2 : (s > 10 ? 10 : s);
     const int o = s / 3 > 0 ? s / 3 : 1;
-    for (int line = 0; line < 3; line++) {
+    for (int line = 0; line < lines; line++) {
     const char *text = buf[line];
     int x = 2 * s;
     const int y = 2 * s + line * 7 * s;

@@ -125,23 +125,61 @@ void pgraph_vk_image_blit(NV2AState *d)
 
     /* An NV09F SRCCOPY between two cached surfaces is a GPU image copy,
      * VRAM to VRAM as on the hardware, not a download, memmove and upload;
-     * whatever the guards reject takes the CPU path below. */
+     * whatever the guards reject takes the CPU path below, at 1x, and with
+     * the profiler's surface list on is listed with the guard that rejected
+     * it (nv2a_blit_cpu_note, NNshi: the frame copies that lose the
+     * internal resolution in Breakdown, Onimusha and R: Racing Evolution) */
+    SurfaceBinding *gdst = pgraph_vk_surface_get(d, dest_addr);
+    /* A whole colour target copied into memory no target covers: one of its
+     * shape made there, so the copy below stays on the GPU at its scale */
+    bool made_dst = false;
+    if (!gdst && surf_src && surf_src->color && !surf_src->swizzle &&
+        image_blit->operation == NV09F_SET_OPERATION_SRCCOPY &&
+        image_blit->in_x == 0 && image_blit->in_y == 0 &&
+        image_blit->out_x == 0 && image_blit->out_y == 0 &&
+        image_blit->width == surf_src->width &&
+        image_blit->height == surf_src->height &&
+        bytes_per_pixel == surf_src->fmt.bytes_per_pixel &&
+        context_surfaces->dest_pitch == surf_src->pitch &&
+        dest_addr + (hwaddr)surf_src->pitch * surf_src->height <=
+            memory_region_size(d->vram) &&
+        (dest_addr + surf_src->size <= source_addr ||
+         source_addr + surf_src->size <= dest_addr)) {
+        gdst = pgraph_vk_surface_create_like(
+            d, surf_src, context_surfaces->dma_image_dest, dest_addr,
+            context_surfaces->dest_pitch);
+        made_dst = true;
+    }
+    const bool blend = image_blit->operation == NV09F_SET_OPERATION_BLEND_AND;
+    const int why =
+        image_blit->operation != NV09F_SET_OPERATION_SRCCOPY && !blend ? 1 :
+        surf_src == NULL ? 2 :
+        gdst == NULL ? 3 :
+        gdst == surf_src ? 4 :
+        !surf_src->color || !gdst->color ? 5 :
+        surf_src->scale != gdst->scale ? 6 :
+        surf_src->swizzle ? 7 :
+        gdst->swizzle ? 8 :
+        surf_src->host_fmt.vk_format != gdst->host_fmt.vk_format ? 9 :
+        blend && !pgraph_vk_surface_blend_ok(pg->vk_renderer_state, surf_src,
+                                             gdst) ? 9 :
+        bytes_per_pixel != surf_src->fmt.bytes_per_pixel ||
+                bytes_per_pixel != gdst->fmt.bytes_per_pixel ? 10 :
+        !pgraph_blit_gpu_fits(d, dest_addr, bytes_per_pixel, surf_src->width,
+                              surf_src->height, surf_src->pitch, gdst->width,
+                              gdst->height, gdst->pitch) ? 11 :
+        0;
+    nv2a_blit_cpu_note(why == 0 && made_dst ? 12 : why, image_blit->operation,
+                       source_addr,
+                       surf_src ? surf_src->width : 0,
+                       surf_src ? surf_src->height : 0,
+                       surf_src ? surf_src->swizzle : false, dest_addr,
+                       gdst ? gdst->width : 0, gdst ? gdst->height : 0,
+                       gdst ? gdst->swizzle : false, image_blit->width,
+                       image_blit->height, bytes_per_pixel);
     {
-        SurfaceBinding *gdst;
-        if (image_blit->operation == NV09F_SET_OPERATION_SRCCOPY &&
-            surf_src != NULL &&
-            (gdst = pgraph_vk_surface_get(d, dest_addr)) != NULL &&
-            gdst != surf_src && surf_src->color && gdst->color &&
-            !surf_src->swizzle && !gdst->swizzle &&
-            surf_src->host_fmt.vk_format == gdst->host_fmt.vk_format &&
-            bytes_per_pixel == surf_src->fmt.bytes_per_pixel &&
-            bytes_per_pixel == gdst->fmt.bytes_per_pixel &&
-            pgraph_blit_gpu_fits(d, dest_addr, bytes_per_pixel,
-                                 surf_src->width, surf_src->height,
-                                 surf_src->pitch, gdst->width, gdst->height,
-                                 gdst->pitch)) {
-
-            bool full_replace = image_blit->out_x == 0 &&
+        if (why == 0) {
+            bool full_replace = !blend && image_blit->out_x == 0 &&
                                 image_blit->out_y == 0 &&
                                 image_blit->width == gdst->width &&
                                 image_blit->height == gdst->height;
@@ -157,46 +195,57 @@ void pgraph_vk_image_blit(NV2AState *d)
                 }
             }
 
-            unsigned int scale = pg->surface_scale_factor;
-            VkCommandBuffer cmd = pgraph_vk_begin_nondraw_commands(pg);
+            if (blend) {
+                /* perform_blit's weight: beta[30:16] of 0x7f80 */
+                uint32_t beta_mult = MIN(beta->beta >> 16, 0x7f80);
+                pgraph_vk_surface_blend_blit(
+                    pg, surf_src, gdst, image_blit->in_x, image_blit->in_y,
+                    image_blit->out_x, image_blit->out_y, image_blit->width,
+                    image_blit->height, beta_mult / (float)0x7f80);
+            } else {
+                unsigned int scale = surf_src->scale;
+                VkCommandBuffer cmd = pgraph_vk_begin_nondraw_commands(pg);
 
-            pgraph_vk_transition_image_layout(
-                pg, cmd, surf_src->image, surf_src->host_fmt.vk_format,
-                pgraph_vk_surface_base_layout(surf_src),
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            pgraph_vk_surface_left_shader_read(&d->pgraph, surf_src);
-            pgraph_vk_transition_image_layout(
-                pg, cmd, gdst->image, gdst->host_fmt.vk_format,
-                pgraph_vk_surface_base_layout(gdst),
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            pgraph_vk_surface_left_shader_read(&d->pgraph, gdst);
+                pgraph_vk_transition_image_layout(
+                    pg, cmd, surf_src->image, surf_src->host_fmt.vk_format,
+                    pgraph_vk_surface_base_layout(surf_src),
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                pgraph_vk_surface_left_shader_read(&d->pgraph, surf_src);
+                pgraph_vk_transition_image_layout(
+                    pg, cmd, gdst->image, gdst->host_fmt.vk_format,
+                    pgraph_vk_surface_base_layout(gdst),
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                pgraph_vk_surface_left_shader_read(&d->pgraph, gdst);
 
-            VkImageCopy region = {
-                .srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .srcSubresource.layerCount = 1,
-                .srcOffset = { (int32_t)(image_blit->in_x * scale),
-                               (int32_t)(image_blit->in_y * scale), 0 },
-                .dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .dstSubresource.layerCount = 1,
-                .dstOffset = { (int32_t)(image_blit->out_x * scale),
-                               (int32_t)(image_blit->out_y * scale), 0 },
-                .extent = { image_blit->width * scale,
-                            image_blit->height * scale, 1 },
-            };
-            vkCmdCopyImage(cmd, surf_src->image,
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gdst->image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                VkImageCopy region = {
+                    .srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .srcSubresource.layerCount = 1,
+                    .srcOffset = { (int32_t)(image_blit->in_x * scale),
+                                   (int32_t)(image_blit->in_y * scale), 0 },
+                    .dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .dstSubresource.layerCount = 1,
+                    .dstOffset = { (int32_t)(image_blit->out_x * scale),
+                                   (int32_t)(image_blit->out_y * scale), 0 },
+                    .extent = { image_blit->width * scale,
+                                image_blit->height * scale, 1 },
+                };
+                vkCmdCopyImage(cmd, surf_src->image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               gdst->image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &region);
 
-            pgraph_vk_transition_image_layout(
-                pg, cmd, surf_src->image, surf_src->host_fmt.vk_format,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-            pgraph_vk_transition_image_layout(
-                pg, cmd, gdst->image, gdst->host_fmt.vk_format,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                pgraph_vk_transition_image_layout(
+                    pg, cmd, surf_src->image, surf_src->host_fmt.vk_format,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                pgraph_vk_transition_image_layout(
+                    pg, cmd, gdst->image, gdst->host_fmt.vk_format,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
-            pgraph_vk_end_nondraw_commands(pg, cmd);
+                pgraph_vk_end_nondraw_commands(pg, cmd);
+            }
 
             /* As after a draw, RAM is behind (draw_dirty). download_pending
              * stays as it is: clearing it would lose a pending read-back

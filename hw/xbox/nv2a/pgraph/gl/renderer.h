@@ -254,6 +254,10 @@ typedef struct QueryReport {
 
 typedef struct PGRAPHGLState {
     GLuint gl_framebuffer;
+    /* signed blending: the copy of the target the shader reads */
+    GLuint gl_blend_dest;
+    unsigned int blend_dest_w, blend_dest_h;
+    GLint blend_dest_fmt;
     /* Display-thread coordination for the scanout. The surface list is
      * owned by the render thread; walking it from the display thread
      * raced against insertions and evictions. have_surfaces is
@@ -565,6 +569,7 @@ void pgraph_gl_own_draw_resume(NV2AState *d);
 extern const XemuCostQueryOps pgraph_gl_cost_ops;
 void pgraph_gl_set_surface_dirty(PGRAPHState *pg, bool color, bool zeta);
 void pgraph_gl_surface_download_if_dirty(NV2AState *d, SurfaceBinding *surface);
+bool pgraph_gl_download_surfaces_in_range_if_dirty(PGRAPHState *pg, hwaddr start, hwaddr size);
 void pgraph_gl_surface_predownload(NV2AState *d, SurfaceBinding *surface);
 void pgraph_gl_parked_materialize_range(NV2AState *d, hwaddr start,
                                         size_t size);

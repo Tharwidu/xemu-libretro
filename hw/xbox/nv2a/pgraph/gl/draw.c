@@ -26,15 +26,6 @@
 #include "debug.h"
 #include "renderer.h"
 
-#ifdef LIBRETRO
-/* Subpixel Offset Scaling (ui/libretro.c): when upscaling, the viewport is
- * moved and widened by 0.5 * (scale - 1) + 0.25 pixels, so the pixel centres
- * of the higher resolution line up with the native ones (upstream xemu PR
- * #3065). Helps some games (Jade Empire, Blinx), breaks others (Splinter
- * Cell), so it is an option, off by default (NNshi). */
-extern int xemu_libretro_subpixel_offset;
-#endif
-
 /* GL queries of the cost model (cost.c): fragment-shader invocations, a
  * target the game's zpass query never uses, and SAMPLES_PASSED while the
  * game's query is closed. */
@@ -325,6 +316,16 @@ void pgraph_gl_draw_begin(NV2AState *d)
         r->wide_lines = line_prim && lw_px > host_max;
 
         pgraph_gl_bind_textures(d);
+        pg->tex_units_rt = 0;
+        for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+            if (!pgraph_is_texture_enabled(pg, i) || !r->texture_binding[i]) {
+                continue;
+            }
+            /* draw_time is set only for a texture from a surface */
+            if (r->texture_binding[i]->draw_time) {
+                pg->tex_units_rt |= 1 << i;
+            }
+        }
         pgraph_gl_bind_shaders(pg);
     }
 
@@ -373,6 +374,10 @@ void pgraph_gl_draw_begin(NV2AState *d)
                                      NV_PGRAPH_BLEND_EQN);
         assert(equation < ARRAY_SIZE(pgraph_blend_equation_gl_map));
         glBlendEquation(pgraph_blend_equation_gl_map[equation]);
+        /* signed blending is done by the shader (blendDest) */
+        if (equation >= 5) {
+            glDisable(GL_BLEND);
+        }
 
         uint32_t blend_color = pgraph_reg_r(pg, NV_PGRAPH_BLENDCOLOR);
         float gl_blend_color[4];
@@ -381,6 +386,16 @@ void pgraph_gl_draw_begin(NV2AState *d)
                      gl_blend_color[3]);
     } else {
         glDisable(GL_BLEND);
+    }
+
+    if (pgraph_reg_r(pg, NV_PGRAPH_BLEND) & NV_PGRAPH_BLEND_LOGICOP_ENABLE) {
+        uint32_t logic_op = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_BLEND),
+                                     NV_PGRAPH_BLEND_LOGICOP);
+        assert(logic_op < ARRAY_SIZE(pgraph_blend_logicop_gl_map));
+        glEnable(GL_COLOR_LOGIC_OP);
+        glLogicOp(pgraph_blend_logicop_gl_map[logic_op]);
+    } else {
+        glDisable(GL_COLOR_LOGIC_OP);
     }
 
     /* Face culling */
@@ -491,26 +506,7 @@ void pgraph_gl_draw_begin(NV2AState *d)
     unsigned int vp_width = pg->surface_binding_dim.width,
                  vp_height = pg->surface_binding_dim.height;
     pgraph_apply_scaling_factor(pg, &vp_width, &vp_height);
-
-#ifdef LIBRETRO
-    float vp_offset = qatomic_read(&xemu_libretro_subpixel_offset) &&
-                      pg->surface_scale_factor > 1
-                      ? 0.5f * (pg->surface_scale_factor - 1) + 0.25f
-                      : 0.0f;
-#else
-    float vp_offset = 0.0f;
-#endif
-    if (vp_offset != 0.0f) {
-        float vp_bounds[4] = {
-            -vp_offset,
-            -vp_offset,
-            (float)vp_width + vp_offset,
-            (float)vp_height + vp_offset,
-        };
-        glViewportIndexedfv(0, vp_bounds);
-    } else {
-        glViewport(0, 0, vp_width, vp_height);
-    }
+    glViewport(0, 0, vp_width, vp_height);
 
     /* Surface clip */
     /* FIXME: Consider moving to PSH w/ window clip */
@@ -610,6 +606,7 @@ void pgraph_gl_draw_end(NV2AState *d)
 
     pgraph_gl_flush_draw(d);
     r->work_since_flush = true;
+    pgraph_vsh_carryover_update(pg);
 
     pg->draw_time++;
     if (r->color_binding && pgraph_color_write_enabled(pg)) {
@@ -623,6 +620,37 @@ void pgraph_gl_draw_end(NV2AState *d)
     NV2A_GL_DGROUP_END();
 }
 
+/* Signed blending: the shader reads the target as it is before the draw
+ * from a copy (blendDest, the unit after the game's textures). A copy
+ * rather than a texture barrier, which macOS's GL 4.1 lacks. */
+static void copy_blend_dest(PGRAPHGLState *r)
+{
+    SurfaceBinding *c = r->color_binding;
+    if (!r->shader_binding->state.psh.signed_blend || !c) {
+        return;
+    }
+    GLint active;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glActiveTexture(GL_TEXTURE0 + NV2A_MAX_TEXTURES);
+    if (!r->gl_blend_dest) {
+        glGenTextures(1, &r->gl_blend_dest);
+    }
+    glBindTexture(GL_TEXTURE_2D, r->gl_blend_dest);
+    if (r->blend_dest_w != c->tex_w || r->blend_dest_h != c->tex_h ||
+        r->blend_dest_fmt != c->tex_fmt) {
+        glTexImage2D(GL_TEXTURE_2D, 0, c->fmt.gl_internal_format, c->tex_w,
+                     c->tex_h, 0, c->fmt.gl_format, c->fmt.gl_type, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        r->blend_dest_w = c->tex_w;
+        r->blend_dest_h = c->tex_h;
+        r->blend_dest_fmt = c->tex_fmt;
+    }
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, c->tex_w, c->tex_h);
+    glActiveTexture(active);
+}
+
 void pgraph_gl_flush_draw(NV2AState *d)
 {
     PGRAPHState *pg = &d->pgraph;
@@ -632,6 +660,7 @@ void pgraph_gl_flush_draw(NV2AState *d)
         return;
     }
     assert(r->shader_binding);
+    copy_blend_dest(r);
 
     /* per-vertex cost of the current config (constant for the flush) */
     unsigned long long vcost_milli = 0, vbytes_milli = 0;
@@ -643,6 +672,7 @@ void pgraph_gl_flush_draw(NV2AState *d)
     if (pg->draw_arrays_length) {
         NV2A_GL_DPRINTF(false, "Draw Arrays");
         nv2a_profile_inc_counter(NV2A_PROF_DRAW_ARRAYS);
+        nv2a_draw_calls += pg->draw_arrays_length;
         assert(pg->inline_elements_length == 0);
         assert(pg->inline_buffer_length == 0);
         assert(pg->inline_array_length == 0);
@@ -664,6 +694,7 @@ void pgraph_gl_flush_draw(NV2AState *d)
     } else if (pg->inline_elements_length) {
         NV2A_GL_DPRINTF(false, "Inline Elements");
         nv2a_profile_inc_counter(NV2A_PROF_INLINE_ELEMENTS);
+        nv2a_draw_calls++;
         assert(pg->inline_buffer_length == 0);
         assert(pg->inline_array_length == 0);
 
@@ -710,6 +741,7 @@ void pgraph_gl_flush_draw(NV2AState *d)
     } else if (pg->inline_buffer_length) {
         NV2A_GL_DPRINTF(false, "Inline Buffer");
         nv2a_profile_inc_counter(NV2A_PROF_INLINE_BUFFERS);
+        nv2a_draw_calls++;
         assert(pg->inline_array_length == 0);
 
         if (pg->compressed_attrs) {
@@ -745,6 +777,7 @@ void pgraph_gl_flush_draw(NV2AState *d)
     } else if (pg->inline_array_length) {
         NV2A_GL_DPRINTF(false, "Inline Array");
         nv2a_profile_inc_counter(NV2A_PROF_INLINE_ARRAYS);
+        nv2a_draw_calls++;
 
         unsigned int index_count = pgraph_gl_bind_inline_array(d);
         glDrawArrays(r->shader_binding->gl_primitive_mode,

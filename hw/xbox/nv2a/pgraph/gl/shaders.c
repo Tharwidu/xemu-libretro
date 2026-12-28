@@ -140,6 +140,10 @@ static bool gl_sso_enabled(void)
 
 static void set_texture_sampler_uniforms(ShaderBinding *binding)
 {
+    GLint blend_dest = glGetUniformLocation(binding->gl_program, "blendDest");
+    if (blend_dest >= 0) {
+        glUniform1i(blend_dest, NV2A_MAX_TEXTURES);
+    }
     for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
         char samplerName[16];
         snprintf(samplerName, sizeof(samplerName), "texSamp%d", i);
@@ -182,7 +186,7 @@ static void update_shader_uniform_locs(ShaderBinding *binding)
 static char *module_get_dir(uint64_t hash)
 {
     return g_strdup_printf("%s/shader_modules/%04x",
-                           xemu_settings_get_base_path(),
+                           xemu_settings_get_cache_path(false),
                            (uint32_t)(hash >> 48));
 }
 
@@ -329,7 +333,7 @@ static void module_save_to_disk(ShaderModuleCacheEntry *module, uint64_t hash)
     }
 
     char *parent = g_strdup_printf("%s/shader_modules",
-                                   xemu_settings_get_base_path());
+                                   xemu_settings_get_cache_path(false));
     qemu_mkdir(parent);
     g_free(parent);
 
@@ -782,7 +786,7 @@ static const char *shader_gl_version = NULL;
 static void shader_create_cache_folder(void)
 {
     char *shader_path = g_strdup_printf("%sshaders_boost",
-                                        xemu_settings_get_base_path());
+                                        xemu_settings_get_cache_path(false));
     qemu_mkdir(shader_path);
     g_free(shader_path);
 }
@@ -792,7 +796,7 @@ static void shader_create_cache_folder(void)
 static char *shader_get_lru_cache_path(void)
 {
     return g_strdup_printf("%s/shader_cache_list_boost",
-                           xemu_settings_get_base_path());
+                           xemu_settings_get_cache_path(false));
 }
 
 /* Cold-boot shader seeds (file I/O in pgraph/seed.c). The disk caches hold
@@ -952,7 +956,7 @@ bool pgraph_gl_shader_load_from_memory(ShaderBinding *binding)
 
 static char *shader_get_bin_directory(uint64_t hash)
 {
-    const char *cfg_dir = xemu_settings_get_base_path();
+    const char *cfg_dir = xemu_settings_get_cache_path(false);
     char *shader_bin_dir =
         g_strdup_printf("%s/shaders_boost/%04x", cfg_dir,
                         (uint32_t)(hash >> 48));
@@ -1218,9 +1222,13 @@ void pgraph_gl_init_shaders(PGRAPHState *pg)
     r->prewarm.state = -1;
 }
 
+static void shader_gen_stop(void);
+
 void pgraph_gl_finalize_shaders(PGRAPHState *pg)
 {
     PGRAPHGLState *r = pg->gl_renderer_state;
+
+    shader_gen_stop();
 
     /* What the flip services hold: the texture touch objects, the seed and
      * prewarm lists. Links in flight stay for the next GL renderer. */
@@ -1653,14 +1661,14 @@ static struct {
 static QemuMutex gen_lock;
 static QemuCond gen_cond;
 static QemuThread gen_thr;
-static bool gen_thr_up;
+static bool gen_thr_up, gen_thr_exit;
 
 static void *shader_gen_worker(void *arg)
 {
     qemu_mutex_lock(&gen_lock);
     for (;;) {
         bool did = false;
-        for (int i = 0; i < GEN_JOBS; i++) {
+        for (int i = 0; i < GEN_JOBS && !gen_thr_exit; i++) {
             if (gen_jobs[i].used && !gen_jobs[i].code) {
                 ShaderModuleCacheKey key = gen_jobs[i].key;
                 qemu_mutex_unlock(&gen_lock);
@@ -1692,11 +1700,31 @@ static void *shader_gen_worker(void *arg)
                 did = true;
             }
         }
+        if (gen_thr_exit) {
+            break;
+        }
         if (!did) {
             qemu_cond_wait(&gen_cond, &gen_lock);
         }
     }
+    qemu_mutex_unlock(&gen_lock);
     return NULL;
+}
+
+/* Ends with the renderer; what is queued waits for the next one's thread */
+static void shader_gen_stop(void)
+{
+    if (!gen_thr_up) {
+        return;
+    }
+    qemu_mutex_lock(&gen_lock);
+    gen_thr_exit = true;
+    qemu_cond_broadcast(&gen_cond);
+    qemu_mutex_unlock(&gen_lock);
+    qemu_thread_join(&gen_thr);
+    qemu_cond_destroy(&gen_cond);
+    qemu_mutex_destroy(&gen_lock);
+    gen_thr_up = gen_thr_exit = false;
 }
 
 /* Under gen_lock. True if queued (or already present). */
@@ -2133,7 +2161,7 @@ static void module_prewarm_scan(PGRAPHGLState *r)
         return;
     }
     char *base = g_strdup_printf("%s/shader_modules",
-                                 xemu_settings_get_base_path());
+                                 xemu_settings_get_cache_path(false));
     GPtrArray *arr = g_ptr_array_new();
     GDir *d1 = g_dir_open(base, 0, NULL);
     if (d1) {

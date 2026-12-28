@@ -7,6 +7,7 @@ block_ss.add(files(
   'blkdebug.c',
   'blklogwrites.c',
   'blkverify.c',
+  'xbox-split.c',
   'block-backend.c',
   'block-copy.c',
   'commit.c',
@@ -41,6 +42,12 @@ block_ss.add(files(
   'throttle-groups.c',
   'write-threshold.c',
 ), zstd, zlib)
+
+# CHD disc images, read through libchdr
+block_ss.add(files(
+  'chd.c',
+  'chd-disc.c',
+), libchdr)
 
 system_ss.add(when: 'CONFIG_TCG', if_true: files('blkreplay.c'))
 system_ss.add(files('block-ram-registrar.c'))

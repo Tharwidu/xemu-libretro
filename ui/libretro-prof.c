@@ -1,5 +1,5 @@
 /*
- * vCPU sampling profiler for the Performance Overlay (NNshi).
+ * vCPU sampling profiler of Profiler (F10) (NNshi).
  *
  * While the overlay is on, a thread stops the vCPU thread about 1000 times
  * a second for a moment and reads its host instruction pointer. A sample
@@ -7,7 +7,7 @@
  * physical address, as i386 blocks are PC-relative); any other sample by
  * the host module and the offset in it. When the overlay goes off, the
  * shares go to RetroArch's log and every bucket to system/xemu/
- * xemu_profile.txt, from which the core's offsets resolve to functions with
+ * "<commit> <game>.txt" (system/xemu), from which the core's offsets resolve to functions with
  * the unstripped build (llvm-symbolizer). The sampling itself slows the
  * vCPU a little: compare runs with the overlay on in both.
  *
@@ -34,6 +34,10 @@
 #include "qemu/osdep.h"
 #include "ui/libretro-prof.h"
 
+bool xemu_lr_prof_pfifo_on;
+bool xemu_lr_prof_vcpu_on;
+#include <glib/gstdio.h>
+
 #if defined(_WIN32)
 #include <windows.h>
 #include "tcg/tcg.h"
@@ -41,6 +45,7 @@
 #include "exec/cpu-common.h"
 #include "system/memory.h"
 #include "qemu/rcu.h"
+#include "target/i386/direct/xd.h"
 
 /* One sampled thread and what was counted for it. */
 typedef struct ProfTarget {
@@ -48,13 +53,17 @@ typedef struct ProfTarget {
     HANDLE h;                /* registered by the thread itself */
     NT_TIB *tib;             /* its TIB, for the stack it is on */
     GHashTable *guest;       /* guest block phys addr -> count (vCPU) */
+    GHashTable *direct;      /* ... of it in Direct x86 blocks */
     GHashTable *host;        /* (module index << 40 | offset) -> count */
     GHashTable *via;         /* "off>off>off" core callers -> count */
     uint64_t samples, jit, jit_unknown, failed;
+    uint64_t jit_direct;     /* translated code samples in Direct x86 blocks */
 } ProfTarget;
 
 static ProfTarget prof_vcpu = { .name = "vCPU" };
 static ProfTarget prof_pfifo = { .name = "pfifo" };
+/* sampled this run (Debug > Profiler: PFIFO/PGRAPH, read at start) */
+static bool prof_pfifo_run, prof_vcpu_run;
 static HANDLE prof_thread;
 static volatile LONG prof_stop;
 static GPtrArray *prof_modules;    /* module names, index = slot */
@@ -202,6 +211,11 @@ static void prof_sample(ProfTarget *t)
         if (tb) {
             gpointer k = GSIZE_TO_POINTER((gsize)tb_page_addr0(tb));
             prof_count(t->guest, (gsize)k);
+            if (tb->xd_entry) {
+                /* a block of the direct core (CPU Core: Direct x86) */
+                t->jit_direct++;
+                prof_count(t->direct, (gsize)k);
+            }
             g_hash_table_insert(prof_tbsize, k,
                                 GSIZE_TO_POINTER((gsize)tb->size));
         } else {
@@ -245,8 +259,12 @@ static DWORD WINAPI prof_fn(LPVOID arg)
     LARGE_INTEGER due = { .QuadPart = -10000 };
 
     while (!prof_stop) {
-        prof_sample(&prof_vcpu);
-        prof_sample(&prof_pfifo);
+        if (prof_vcpu_run) {
+            prof_sample(&prof_vcpu);
+        }
+        if (prof_pfifo_run) {
+            prof_sample(&prof_pfifo);
+        }
         if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
             WaitForSingleObject(timer, INFINITE);
         } else {
@@ -262,14 +280,16 @@ static DWORD WINAPI prof_fn(LPVOID arg)
 static void prof_target_init(ProfTarget *t)
 {
     t->guest = g_hash_table_new(NULL, NULL);
+    t->direct = g_hash_table_new(NULL, NULL);
     t->host = g_hash_table_new(NULL, NULL);
     t->via = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    t->samples = t->jit = t->jit_unknown = t->failed = 0;
+    t->samples = t->jit = t->jit_unknown = t->failed = t->jit_direct = 0;
 }
 
 static void prof_target_free(ProfTarget *t)
 {
     g_hash_table_destroy(t->guest);
+    g_hash_table_destroy(t->direct);
     g_hash_table_destroy(t->host);
     g_hash_table_destroy(t->via);
 }
@@ -277,6 +297,13 @@ static void prof_target_free(ProfTarget *t)
 void xemu_lr_prof_start(void)
 {
     if (!prof_vcpu.h || prof_thread) {
+        return;
+    }
+    /* Debug > Profiler: vCPU and Profiler: PFIFO/PGRAPH pick the threads;
+     * with neither, nothing is sampled */
+    prof_vcpu_run = qatomic_read(&xemu_lr_prof_vcpu_on);
+    prof_pfifo_run = qatomic_read(&xemu_lr_prof_pfifo_on);
+    if (!prof_vcpu_run && !prof_pfifo_run) {
         return;
     }
     prof_core_text();
@@ -288,6 +315,9 @@ void xemu_lr_prof_start(void)
     prof_bases = g_array_new(FALSE, TRUE, sizeof(uintptr_t));
     g_array_set_size(prof_bases, 1);
     prof_stop = 0;
+    if (xd_active) {
+        xd_stats_begin();
+    }
     prof_start_us = g_get_monotonic_time();
     prof_thread = CreateThread(NULL, 0, prof_fn, NULL, 0, NULL);
     if (prof_thread) {
@@ -326,6 +356,11 @@ static double pct(const ProfTarget *t, uint64_t n)
 }
 
 /* One thread's shares to the log and, with f, its section of the file. */
+static void prof_xd_line(void *opaque, const char *line)
+{
+    fprintf((FILE *)opaque, "# xd %s\n", line);
+}
+
 static void prof_report(ProfTarget *t, XemuLrProfLog log, FILE *f)
 {
     GArray *guest = prof_sorted(t->guest), *host = prof_sorted(t->host);
@@ -345,6 +380,11 @@ static void prof_report(ProfTarget *t, XemuLrProfLog log, FILE *f)
         log("%s profile: translated guest code %.1f%% (%.1f%% in blocks "
             "already gone)\n", t->name, pct(t, t->jit),
             pct(t, t->jit_unknown));
+        if (xd_active) {
+            log("%s profile: of it Direct x86 %.1f%%, recompiler %.1f%%\n",
+                t->name, pct(t, t->jit_direct),
+                pct(t, t->jit - t->jit_direct - t->jit_unknown));
+        }
     }
     for (unsigned i = 0; i < prof_modules->len; i++) {
         if (per_module[i]) {
@@ -365,10 +405,57 @@ static void prof_report(ProfTarget *t, XemuLrProfLog log, FILE *f)
         fprintf(f, "# jit %" PRIu64 " jit_unknown %" PRIu64
                 " unreadable %" PRIu64 "\n",
                 t->jit, t->jit_unknown, t->failed);
+        if (xd_active) {
+            /* CPU Core: Direct x86. Samples: of the translated code's,
+             * those in its blocks ("direct" lines: per guest block). The
+             * xd lines count since the profile started. */
+            fprintf(f, "# jit_direct %" PRIu64 " jit_recompiler %" PRIu64
+                    "\n", t->jit_direct,
+                    t->jit - t->jit_direct - t->jit_unknown);
+            if (t == &prof_vcpu) {
+                xd_stats_lines(prof_xd_line, f);
+            }
+        }
         for (unsigned i = 0; i < guest->len; i++) {
             ProfEntry *e = &g_array_index(guest, ProfEntry, i);
             fprintf(f, "guest 0x%08" PRIx64 " %" PRIu64 "\n", e->key,
                     e->count);
+        }
+        {
+            GArray *direct = prof_sorted(t->direct);
+            for (unsigned i = 0; i < direct->len; i++) {
+                ProfEntry *e = &g_array_index(direct, ProfEntry, i);
+                fprintf(f, "direct 0x%08" PRIx64 " %" PRIu64 "\n", e->key,
+                        e->count);
+            }
+            g_array_free(direct, TRUE);
+        }
+        if (xd_active && t == &prof_vcpu) {
+            /* the blocks only ever seen as the recompiler's: why, the
+             * samples by reason and the hottest ones */
+            GHashTable *why = g_hash_table_new(g_str_hash, g_str_equal);
+            unsigned shown = 0;
+            for (unsigned i = 0; i < guest->len; i++) {
+                ProfEntry *e = &g_array_index(guest, ProfEntry, i);
+                const char *w = xd_why((uint32_t)e->key);
+                if (g_hash_table_lookup(t->direct,
+                                        GSIZE_TO_POINTER((gsize)e->key))) {
+                    continue;
+                }
+                g_hash_table_insert(why, (gpointer)w, GSIZE_TO_POINTER(
+                    GPOINTER_TO_SIZE(g_hash_table_lookup(why, w)) +
+                    (gsize)e->count));
+                if (shown++ < 60) {
+                    fprintf(f, "why 0x%08" PRIx64 " %" PRIu64 " %s\n",
+                            e->key, e->count, w);
+                }
+            }
+            g_hash_table_iter_init(&it, why);
+            while (g_hash_table_iter_next(&it, &k, &v)) {
+                fprintf(f, "# recompiler blocks, %s: %" PRIu64 " samples\n",
+                        (char *)k, (uint64_t)GPOINTER_TO_SIZE(v));
+            }
+            g_hash_table_destroy(why);
         }
         for (unsigned i = 0; i < host->len; i++) {
             ProfEntry *e = &g_array_index(host, ProfEntry, i);
@@ -404,14 +491,23 @@ static void prof_report(ProfTarget *t, XemuLrProfLog log, FILE *f)
     g_array_free(host, TRUE);
 }
 
-void xemu_lr_prof_stop(XemuLrProfLog log, const char *dir)
+void xemu_lr_prof_stop(XemuLrProfLog log, const char *path,
+                       const char *header)
 {
     FILE *f = NULL;
-    char *path = NULL;
 
     if (!prof_thread) {
         if (!prof_vcpu.h) {
             log("vCPU profile: no vCPU thread registered\n");
+        }
+        /* nothing sampled: the file still gets the run's description, for
+         * the sections the other Profiler options add after it */
+        f = path && *path ? g_fopen(path, "w") : NULL;
+        if (f) {
+            if (header) {
+                fputs(header, f);
+            }
+            fclose(f);
         }
         return;
     }
@@ -421,12 +517,18 @@ void xemu_lr_prof_stop(XemuLrProfLog log, const char *dir)
     prof_thread = NULL;
     prof_end_us = g_get_monotonic_time();
 
-    if (dir && *dir) {
-        path = g_build_filename(dir, "xemu_profile.txt", NULL);
-        f = fopen(path, "w");
+    if (path && *path) {
+        f = g_fopen(path, "w"); /* UTF-8 names on Windows too */
     }
-    prof_report(&prof_vcpu, log, f);
-    if (prof_pfifo.h) {
+    if (f && header) {
+        fputs(header, f);
+    }
+    if (prof_vcpu_run) {
+        prof_report(&prof_vcpu, log, f);
+    }
+    if (!prof_pfifo_run) {
+        /* off in Debug: no section */
+    } else if (prof_pfifo.h) {
         prof_report(&prof_pfifo, log, f);
     } else {
         log("pfifo profile: no GPU thread registered\n");
@@ -438,7 +540,6 @@ void xemu_lr_prof_stop(XemuLrProfLog log, const char *dir)
         log("vCPU profile: could not write %s\n", path);
     }
 
-    g_free(path);
     prof_target_free(&prof_vcpu);
     prof_target_free(&prof_pfifo);
     g_hash_table_destroy(prof_tbsize);
@@ -460,9 +561,18 @@ void xemu_lr_prof_start(void)
 {
 }
 
-void xemu_lr_prof_stop(XemuLrProfLog log, const char *dir)
+void xemu_lr_prof_stop(XemuLrProfLog log, const char *path,
+                       const char *header)
 {
-    (void)dir;
+    /* no samples here, but the file still gets the run's description, and
+     * the renderer's counters after it */
+    FILE *f = path && *path ? g_fopen(path, "w") : NULL;
+    if (f) {
+        if (header) {
+            fputs(header, f);
+        }
+        fclose(f);
+    }
     log("vCPU profile: only in Windows builds\n");
 }
 

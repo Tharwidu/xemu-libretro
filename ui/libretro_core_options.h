@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "libretro.h"
+#include "target/i386/direct/xd.h"
 
 #ifndef HAVE_NO_LANGEXTRA
 #include "libretro_core_options_intl.h"
@@ -69,12 +70,17 @@ struct retro_core_option_v2_category option_cats_us[] = {
     {
         "system",
         "System (Restart)",
-        "The machine itself: memory, network, boot and CPU. Taken when the content starts (Trim HDD on Close when it closes)."
+        "The machine itself: memory, network, boot and language. Taken when the content starts (Trim HDD on Close when it closes)."
     },
     {
         "video",
         "Video",
         "Configure video rendering settings."
+    },
+    {
+        "debug",
+        "Debug",
+        "The profiler and switches for finding what slows a game down or breaks it: the CPU and GPU fast paths and the renderer's details. Best left as they are otherwise."
     },
     {
         "audio",
@@ -95,6 +101,50 @@ struct retro_core_option_v2_category option_cats_us[] = {
 };
 
 struct retro_core_option_v2_definition option_defs_us[] = {
+#if XD_AVAILABLE
+    {
+        "xemu_cpu_core",
+        "CPU Core (Restart)",
+        NULL,
+        "How the game's x86 code is run. \"Recompiler\" translates it, on every host. \"Direct x86\" (experimental) runs the game's code as its own instructions on x86-64 hosts, floating point included, with the game's memory mapped by the host's MMU, and leaves the rest to the recompiler. Its floating point is the processor's own, which the recompiler's is with Hard FPU off. Needs Linux, or Windows 10 1803 or newer; otherwise the recompiler is used. Restart RetroArch after changing it.",
+        NULL,
+        "system",
+        {
+            { "recompiler", "Recompiler" },
+            { "direct",     "Direct x86 (Experimental)" },
+            { NULL, NULL },
+        },
+        "direct"
+    },
+#endif
+    {
+        "xemu_cpu_boost",
+        "CPU Boost (Restart)",
+        NULL,
+        "Faster paths for the guest CPU and the audio processor: native SSE and a wider jump cache. Turn it off if a game misbehaves. Taken when the content starts.",
+        NULL,
+        "system",
+        {
+            { "enabled",  "Enabled" },
+            { "disabled", "Disabled" },
+            { NULL, NULL },
+        },
+        "enabled"
+    },
+    {
+        "xemu_hard_fpu",
+        "Hardware FPU Emulation (Restart)",
+        NULL,
+        "Use host FPU for x87 emulation. Faster but may have minor inaccuracies. Taken when the content starts.",
+        NULL,
+        "system",
+        {
+            { "enabled",  "Enabled" },
+            { "disabled", "Disabled" },
+            { NULL, NULL },
+        },
+        "enabled"
+    },
     {
         "xemu_memory",
         "System Memory (MB)",
@@ -113,12 +163,13 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         "xemu_network_backend",
         "Network Backend",
         NULL,
-        "Enable network support for Xbox games with LAN/System Link features. NAT backend provides basic connectivity.",
+        "Enable network support for Xbox games with LAN/System Link features. NAT backend provides basic connectivity, and port 2121 on this computer reaches the FTP server of the Xbox dashboard (connect to this computer's LAN address in active mode, e.g. ftp://xbox:xbox@192.168.1.10:2121/). UDP Tunnel enables System Link multiplayer configured via system/xemu/net.cfg (bind_addr, remote_addr).",
         NULL,
         "system",
         {
             { "disabled", "Disabled" },
             { "nat",      "NAT" },
+            { "udp",      "UDP Tunnel" },
             { NULL, NULL },
         },
         "disabled"
@@ -139,34 +190,6 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         },
         "enabled"
     },
-    {
-        "xemu_hard_fpu",
-        "Hardware FPU Emulation",
-        NULL,
-        "Use host FPU for x87 emulation. Faster but may have minor inaccuracies.",
-        NULL,
-        "system",
-        {
-            { "enabled",  "Enabled" },
-            { "disabled", "Disabled" },
-            { NULL, NULL },
-        },
-        "enabled"
-    },
-    {
-        "xemu_cpu_boost",
-        "CPU Boost",
-        NULL,
-        "Faster paths for the guest CPU and the audio processor: native SSE and a wider jump cache. Turn it off if a game misbehaves.",
-        NULL,
-        "system",
-        {
-            { "enabled",  "Enabled" },
-            { "disabled", "Disabled" },
-            { NULL, NULL },
-        },
-        "enabled"
-    },
     /* NOTE: File path options (bootrom, bios, hdd, eeprom) are not exposed
      * as core options because they require text input which core options
      * don't support (dropdown only). Paths are auto-detected from
@@ -178,12 +201,11 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         "xemu_language",
         "System Language",
         NULL,
-        "The language the console's settings give games, in place of the dashboard's setting. Dashboard keeps the language the EEPROM has. Auto is RetroArch's language when the Xbox has it, English otherwise.",
+        "The language the console's settings give games, in place of the dashboard's setting. Auto is RetroArch's language when the Xbox has it, English otherwise.",
         NULL,
         "system",
         {
             { "auto",       "Auto" },
-            { "dashboard",  "Dashboard" },
             { "english",    "English" },
             { "japanese",   "Japanese" },
             { "german",     "German" },
@@ -201,7 +223,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         "xemu_hdd_trim",
         "Trim HDD on Close",
         NULL,
-        "When the game is closed, empties the hard disk's cache partitions X, Y and Z (games format them again when they need them) and rewrites the image without unused space, so the file shrinks. Needs as much free space as the image's data for a moment. Skipped while the image holds a savestate. Done when the game closes, not at its next start.",
+        "When the content closes, empties the cache partitions X, Y and Z of the common hard disk image (xbox_hdd.qcow2) and rewrites it without unused space, so the file shrinks. Games keep their caches in images of their own (system/xemu/cache) and do not use those partitions any more; this does not touch them: a game's cache is cleared by deleting its file there. The saves on E: and F: stay. Needs as much free space as the image's data for a moment. Skipped while the image holds a savestate. Done when the content closes, not at its next start.",
         NULL,
         "system",
         {
@@ -244,6 +266,39 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         },
         "software"
     },
+    /* Auto by default: All, as standalone, but None on AMD, where they draw
+     * garbage (NNshi); fewer for a GPU that crashes on one of them (Akrido) */
+    {
+        "xemu_vk_fast_paths",
+        "Vulkan Fast Paths (Restart)",
+        NULL,
+        "Currently only confirmed to work on Nvidia graphics cards, broken on AMD. Affects shader compilation speed on Vulkan. \"All\" is the fastest but can crash some games. \"Auto\" is None on AMD graphics cards and All on others.",
+        NULL,
+        "video",
+        {
+            { "auto",     "Auto" },
+            { "all",      "All" },
+            { "no_gpl",   "No Pipeline Libraries" },
+            { "no_dyn",   "No Dynamic States" },
+            { "none",     "None" },
+            { NULL, NULL },
+        },
+        "auto"
+    },
+    {
+        "xemu_async_pipelines",
+        "Asynchronous Pipelines (Vulkan)",
+        NULL,
+        "Draws whose shaders or pipelines are still being compiled are skipped instead of waiting for them. Removes most first-time stutter, objects appear a little later. On the first start of a game, something it draws only once can stay missing or wrong; from the next start on, what was compiled before is used at once. Needs the pipeline libraries of Vulkan Fast Paths.",
+        NULL,
+        "video",
+        {
+            { "disabled", "Disabled" },
+            { "enabled",  "Enabled" },
+            { NULL, NULL },
+        },
+        "enabled"
+    },
     /* 16:9 by default, unlike standalone's dashboard setting: the core is for
      * computers, whose displays are 16:9 nearly always, and no one should
      * have to go to the dashboard first (NNshi) */
@@ -251,11 +306,10 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         "xemu_video_aspect",
         "System Aspect Ratio (Restart)",
         NULL,
-        "The display shape the console's video settings report to games, in place of the dashboard's setting. At 16:9, games that support widescreen run in widescreen; at 4:3 they run in 4:3. Set it to the shape of your display. Letterbox is the dashboard's 4:3 with widescreen games letterboxed. Dashboard keeps the dashboard's setting.",
+        "The display shape the console's video settings report to games, in place of the dashboard's setting. At 16:9, games that support widescreen run in widescreen; at 4:3 they run in 4:3. Set it to the shape of your display. Letterbox is the dashboard's 4:3 with widescreen games letterboxed.",
         NULL,
         "video",
         {
-            { "dashboard", "Dashboard" },
             { "4:3",       "4:3" },
             { "16:9",      "16:9" },
             { "letterbox", "Letterbox" },
@@ -282,9 +336,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
      * bars are not part of what they mean to show (NNshi) */
     {
         "xemu_overscan_crop",
-        "Crop Vertical Overscan",
+        "Crop Overscan",
         NULL,
-        "Some games draw a 448-line picture inside the Xbox's 480 lines, with black bars above and below. Auto crops 16 of every 480 lines at the top and at the bottom of the games on the core's list of such games and stretches the rest to the full height, keeping the aspect ratio.",
+        "Some games draw a 448-line picture inside the Xbox's 480 lines, with black bars above and below, a few also a narrower one with bars at the sides. Auto crops the bars of the games on the core's list of such games and stretches the rest to the full frame, keeping the aspect ratio.",
         NULL,
         "video",
         {
@@ -316,20 +370,50 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         },
         "1"
     },
-    /* Off by default: it helps some games and breaks others (NNshi) */
+    /* Off by default; a test option for now: which sizes help is for the
+     * testers to find out (NNshi) */
     {
-        "xemu_subpixel_offset",
-        "Subpixel Offset Scaling",
+        "xemu_scale_threshold",
+        "Upscaling Threshold",
         NULL,
-        "With an Internal Resolution Scale above 1x, moves the picture by a fraction of a pixel so the pixels of the higher resolution line up with the original ones. Fixes ghosting and seams in some games (Jade Empire, Blinx) and breaks others (Splinter Cell). Off is as before.",
+        "With an Internal Resolution Scale above 1x, render targets whose larger side is at or below this size are drawn at 1x. Small buffers such as bloom, glow or reflection passes then match the original look instead of turning into sharp, blocky artifacts. Vulkan only. Changing it rebuilds the render targets.",
         NULL,
         "video",
         {
-            { "off", "OFF" },
-            { "on", "ON" },
+            { "0",   "OFF" },
+            { "16",  "16" },
+            { "32",  "32" },
+            { "64",  "64" },
+            { "96",  "96" },
+            { "128", "128" },
+            { "160", "160" },
+            { "192", "192" },
+            { "256", "256" },
+            { "320", "320" },
+            { "384", "384" },
+            { "448", "448" },
+            { "512", "512" },
+            { "640", "640" },
+            { "720", "720" },
             { NULL, NULL },
         },
-        "off"
+        "0"
+    },
+    /* Auto by default: Nearest Neighbor is a test switch for finding
+     * upscaling artifacts (NNshi) */
+    {
+        "xemu_texture_upscaling",
+        "Texture Filtering",
+        NULL,
+        "How textures are filtered, at any Internal Resolution Scale. \"Auto\" uses the filter the game asks for. \"Nearest Neighbor\" reads every texture without filtering, magnified and minified (mipmaps stay), except the game's own render targets (bloom, blur, the 3D picture): a test switch to tell artifacts caused by bilinear sampling, such as at texture edges, from the rest. Vulkan only.",
+        NULL,
+        "video",
+        {
+            { "auto",    "Auto" },
+            { "nearest", "Nearest Neighbor" },
+            { NULL, NULL },
+        },
+        "auto"
     },
     /* NNshi, xemu-project/xemu#409: most games filter with no anisotropy */
     {
@@ -348,23 +432,6 @@ struct retro_core_option_v2_definition option_defs_us[] = {
             { NULL, NULL },
         },
         "1"
-    },
-    {
-        "xemu_avpack",
-        "AV Pack (Restart)",
-        NULL,
-        "Select the AV pack type. Affects available video modes.",
-        NULL,
-        "video",
-        {
-            { "hdtv",      "HDTV" },
-            { "composite", "Composite" },
-            { "svideo",    "S-Video" },
-            { "scart",     "SCART" },
-            { "vga",       "VGA" },
-            { NULL, NULL },
-        },
-        "hdtv"
     },
     /* Off by default in this fork: on EmuVR's RetroArch 1.7.5 Halo 2's menus
      * fell back to the intro within two seconds with it on (buildbot build
@@ -389,28 +456,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
     },
     {
         "xemu_use_dsp",
-        "APU DSP Emulation (Restart)",
+        "APU DSP Emulation",
         NULL,
-        "Emulates the APU's DSP, which plays the games' effects, reverb and much of their music: without it the sound is flat. Taken when the content starts; switching it while a game runs garbled the sound.",
-        NULL,
-        "audio",
-        {
-            { "disabled", "Disabled" },
-            { "enabled",  "Enabled" },
-            { NULL, NULL },
-        },
-        "enabled"
-    },
-    /* APU DSP Emulation and DSP JIT on by default, unlike standalone: the
-     * sound is flat without the DSP, and it costs no speed, as the CPU
-     * thread is what limits xemu (NNshi). HRTF and the voice processor's
-     * threads as standalone's (config_spec.yml: audio.hrtf,
-     * audio.vp.num_workers) */
-    {
-        "xemu_dsp_jit",
-        "DSP JIT (Restart)",
-        NULL,
-        "Runs APU DSP Emulation's programs as compiled code instead of interpreting them: faster, as standalone's DSP JIT. Only does something with APU DSP Emulation on. Taken when the content starts.",
+        "Emulates the APU's DSP, which plays the games' effects, reverb and much of their music: without it the sound is flat. Takes effect right away.",
         NULL,
         "audio",
         {
@@ -452,47 +500,207 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         "0"
     },
     {
-        "xemu_smooth_first_play",
-        "Smooth First Play (Restart)",
-        NULL,
-        "Compiles the shaders a game is known to use while it boots, so the first minutes do not stutter while they are compiled. On OpenGL it keeps what it compiles in the shader cache, which is always on.",
-        NULL,
-        "video",
-        {
-            { "enabled",  "Enabled" },
-            { "disabled", "Disabled" },
-            { NULL, NULL },
-        },
-        "enabled"
-    },
-    /* All by default, as standalone; fewer for a GPU that crashes on one
-     * of them (Akrido) */
-    {
-        "xemu_vk_fast_paths",
-        "Vulkan Fast Paths (Restart)",
-        NULL,
-        "Affects shader compilation speed on Vulkan. \"All\" is the fastest but can crash some games.",
-        NULL,
-        "video",
-        {
-            { "all",      "All" },
-            { "no_gpl",   "No Pipeline Libraries" },
-            { "no_dyn",   "No Dynamic States" },
-            { "none",     "None" },
-            { NULL, NULL },
-        },
-        "all"
-    },
-    {
         "xemu_mspf_overlay",
-        "Performance Overlay",
+        "Profiler (F10)",
         NULL,
-        "Shows three lines in the top left corner. FPS: the frames per second the game shows, as in standalone xemu's video debug overlay, over its last 60 frames. GPU: the frame rate the game could reach from the time it takes to draw a frame (standalone's MSPF), averaged over its last 60 frames and updated every 20 frames; valid only when the GPU is what limits the game. NV2A IDLE: the share of time since the overlay was turned on that the GPU thread waited for the game to send work; high while the frame rate is below the game's target means the CPU is what limits it. F10 on the keyboard turns the overlay on or off, and each time it comes on NV2A IDLE starts over. On Windows, while it is on the core also samples where the CPU emulation spends its time (this slows it slightly), and when it goes off writes the shares to RetroArch's log and every sample to system/xemu/xemu_profile.txt. While on, the core also writes to RetroArch's log every 300 runs how the guest's frames and the frontend's runs lined up. Takes effect right away.",
+        "Shows its lines in the top left corner. FPS: the frames per second the game shows, as in standalone xemu's video debug overlay, over its last 60 frames. GPU: the frame rate the game could reach from the time it takes to draw a frame (standalone's MSPF), averaged over its last 60 frames and updated every 20 frames; valid only when the GPU is what limits the game. NV2A IDLE: the share of time since the profiler was turned on that the GPU thread waited for the game to send work; high while the frame rate is below the game's target means the CPU is what limits it. DRAW: the draw calls the game's frame takes, averaged over 20 frames. F10 on the keyboard turns the profiler on or off, and each time it comes on NV2A IDLE starts over. With one of the Profiler options below on, turning the profiler off writes a file to system/xemu/<commit> <game>.txt (the same run again overwrites it): the core's version, the game, the settings that matter for speed and the run's average FPS, GPU, NV2A IDLE and draws per frame, then what those options add. With none of them on, there is only the overlay and no file. While on, the core also writes to RetroArch's log every 300 runs how the guest's frames and the frontend's runs lined up. Takes effect right away.",
         NULL,
-        "video",
+        "debug",
         {
             { "disabled", NULL },
             { "enabled",  NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    {
+        "xemu_prof_vcpu",
+        "Profiler: vCPU",
+        NULL,
+        "Windows: with the profiler on, the core samples where the CPU emulation spends its time (this slows it slightly), and when it goes off writes the shares to RetroArch's log and every sample to the profile file. Read when the profiler comes on.",
+        NULL,
+        "debug",
+        {
+            { "disabled", NULL },
+            { "enabled",  NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    {
+        "xemu_prof_pfifo",
+        "Profiler: PFIFO/PGRAPH",
+        NULL,
+        "Windows: with the profiler on, the GPU thread (the pushbuffer and the renderer) is sampled beside the CPU emulation, and the profile file gets its section after the CPU's: where it spends its time and what it waits for. Read when the profiler comes on.",
+        NULL,
+        "debug",
+        {
+            { "disabled", NULL },
+            { "enabled",  NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    {
+        "xemu_prof_counters",
+        "Profiler: Renderer Counters",
+        NULL,
+        "The profile file ends with the renderer's counters per second over the run: draws, pipeline and shader binds, texture uploads, surface downloads, syncs with the host GPU and why.",
+        NULL,
+        "debug",
+        {
+            { "disabled", NULL },
+            { "enabled",  NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    {
+        "xemu_prof_s2t",
+        "Profiler: Missed Render Targets",
+        NULL,
+        "Vulkan: the profile file lists the textures that sit on memory the game renders into but are not taken from that render target (they go through RAM instead, which is slow), each case once with its count and the texture's and the render target's address, format, size and pitch.",
+        NULL,
+        "debug",
+        {
+            { "disabled", NULL },
+            { "enabled",  NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    {
+        "xemu_prof_surf",
+        "Profiler: Surface Downloads and Uploads",
+        NULL,
+        "Vulkan: the profile file lists the render targets read back into RAM and written back to the GPU, by the part of the renderer that asked for it, with each render target's address, size and format. Also the render targets evicted, with why and the target that replaced them, and every 2D image blit (the GPU's blitter, NV09F): copied on the GPU at the internal resolution, or the CPU way at 1x and why.",
+        NULL,
+        "debug",
+        {
+            { "disabled", NULL },
+            { "enabled",  NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    {
+        "xemu_prof_pacing",
+        "Profiler: Frame Pacing",
+        NULL,
+        "With the profiler on, the core records the time of every frame the game flips and of every frame it hands to RetroArch, with how many new game frames each showed, when its run began and how long it waited for the game and the renderer. The profile file gets the intervals' histograms, the longest ones, and every frame. Read when the profiler comes on.",
+        NULL,
+        "debug",
+        {
+            { "disabled", NULL },
+            { "enabled",  NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    {
+        "xemu_prof_hdd",
+        "Profiler: Game Cache Disk",
+        NULL,
+        "The profile file ends with what the game did with its cache partitions X, Y and Z over the run, in MB each: read, read where its cache image holds nothing (never written, as when a game does not find the cache it wrote before), written and zeroed.",
+        NULL,
+        "debug",
+        {
+            { "disabled", NULL },
+            { "enabled",  NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    /* On by default: OutRun 2's finished frames were shown 8-12 ms late
+     * without it (NNshi); off to compare */
+    {
+        "xemu_display_sync",
+        "Display Between Commands",
+        NULL,
+        "On: the frame for RetroArch is drawn as soon as RetroArch asks for it, between two of the game's commands. Off: it waits until the renderer has gone through the rest of the commands the game has already queued, often most of the next frame, so a finished frame can be shown late.",
+        NULL,
+        "debug",
+        {
+            { "disabled", NULL },
+            { "enabled",  NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    /* Off by default: the frontend holds its queue's lock while it presents,
+     * and the renderer submits many times a frame */
+    {
+        "xemu_vk_internal_queue",
+        "Vulkan: Internal Queue (Restart)",
+        NULL,
+        "Off: when the GPU has a second queue in RetroArch's queue family, the renderer submits its work there, so it doesn't wait while RetroArch presents. On: it shares RetroArch's own queue, for tools that capture a frame (RenderDoc) and may not handle two queues. Taken when the content starts.",
+        NULL,
+        "debug",
+        {
+            { "disabled", NULL },
+            { "enabled",  NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    /* Off by default: a diagnostic, it slows rendering a little (NNshi) */
+    {
+        "xemu_vk_lost_report",
+        "Vulkan: Device Lost Report (Restart)",
+        NULL,
+        "When the GPU is lost (VK_ERROR_DEVICE_LOST), writes system/xemu/xemu_device_lost.txt: the call that failed, the last submits, and the work the GPU was doing when it was lost. The renderer marks every draw, clear, upload, conversion and render pass in GPU memory for it (AMD buffer markers, Nvidia checkpoints), and adds the driver's fault description where it has one. Slows rendering a little. Taken when the content starts.",
+        NULL,
+        "debug",
+        {
+            { "disabled", NULL },
+            { "enabled",  NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    /* Auto by default: on only for the games known to need it (NNshi: PGR1
+     * 31 % slower with upstream's 157277b, which only a few games need) */
+    {
+        "xemu_fog_carry",
+        "Fog Carryover",
+        NULL,
+        "The fog value a vertex program leaves is carried over to the next draw, as on the Xbox. Only a few games need it (Blade II's shadow colour, the FIFA and Madden games); it runs each vertex program on the CPU after every draw and costs speed in games with many draws (PGR). Auto turns it on for the games known to need it, On for every game. Takes effect right away.",
+        NULL,
+        "debug",
+        {
+            { "auto",    "Auto" },
+            { "enabled", NULL },
+            { NULL, NULL },
+        },
+        "auto"
+    },
+    /* Off by default, opt-in (NNshi): it still has misses and false
+     * positives in some games, not yet an improvement everywhere */
+    {
+        "xemu_half_pixel_offset",
+        "Half-Pixel Offset",
+        NULL,
+        "With an Internal Resolution Scale above 1x, the corners of flat 2D primitives (UI, menus, full-screen images and passes) that the game put on a half pixel are moved so their edges cover the pixels they cover at 1x: no thin seams, gaps or doubled lines at bars, letterboxes and screen-aligned images. The texture stays where it is. Changing it compiles new shaders.",
+        NULL,
+        "debug",
+        {
+            { "disabled", "OFF" },
+            { "enabled",  "ON" },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    /* Off by default, opt-in (NNshi), as Half-Pixel Offset */
+    {
+        "xemu_native_2d_sampling",
+        "Native 2D Sampling",
+        NULL,
+        "With an Internal Resolution Scale above 1x, flat unrotated 2D draws (UI, menus, text, full-screen images) read their textures at the centre of the original 1x pixel, so they show the texels the game shows at 1x: no text half a pixel off, no neighbouring images of a texture atlas bleeding into the edges. The game's own render targets and additively blended effects (glare, lights) are read as the game asks. Changing it compiles new shaders.",
+        NULL,
+        "debug",
+        {
+            { "disabled", "OFF" },
+            { "enabled",  "ON" },
             { NULL, NULL },
         },
         "disabled"

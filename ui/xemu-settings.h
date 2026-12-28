@@ -48,6 +48,10 @@ void xemu_settings_set_path(const char *path);
 // Get the path of the base settings dir
 const char *xemu_settings_get_base_path(void);
 
+// The shader cache directory of a renderer (libretro: <base>opengl/ or
+// <base>vulkan/, plus chihiro/ for a Chihiro game), ending in a separator
+const char *xemu_settings_get_cache_path(bool vulkan);
+
 /* CHIHIRO (not upstream): the machine asked for on the command line
  * (-machine ...,chihiro=on|off, see xemu_chihiro_mode_ask), else the loaded
  * image's. An Xbox disc (XISO) boots an Xbox, any other image boots a
@@ -61,9 +65,6 @@ void xemu_chihiro_mode_ask(bool chihiro);
  * xemu_chihiro_mode() call. Load Disc on a Chihiro only sets dvd_path for
  * the next launch. */
 const char *xemu_chihiro_image(void);
-
-/* DOGE (not upstream) easter egg: [doge] doge_mode = 'wow', read once. */
-bool xemu_doge_mode(void);
 
 /* Debug mode (perf.debug_mode; XEMU_DEBUG_MODE=1 or 0 decides for one
  * session): the session log gets the Chihiro log categories and the

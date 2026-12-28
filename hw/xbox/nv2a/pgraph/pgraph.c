@@ -146,6 +146,10 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
         hwaddr context_address =
             PG_GET_MASK(NV_PGRAPH_CHANNEL_CTX_POINTER,
                      NV_PGRAPH_CHANNEL_CTX_POINTER_INST) << 4;
+        // See https://github.com/XboxDev/nxdk/blob/fc80bac41477b51d0be72dfad02a82157e4cd98c/lib/pbkit/pbkit.c#L1281
+        const hwaddr vsh_const_offset = 0x231C;
+        const hwaddr vsh_const_size =
+            NV2A_VERTEXSHADER_CONSTANTS * 4 * sizeof(uint32_t);
 
         if (val & NV_PGRAPH_CHANNEL_CTX_TRIGGER_READ_IN) {
 #if DEBUG_NV2A
@@ -164,9 +168,46 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 
             pgraph_reg_w(pg, NV_PGRAPH_CTX_USER, context_user);
             // pgraph_set_context_user(d, context_user);
+
+            if (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D) {
+                assert(context_address + vsh_const_offset + vsh_const_size <=
+                       memory_region_size(&d->ramin));
+                const uint32_t *vsh_const_ptr =
+                    (const uint32_t *)(context_ptr + vsh_const_offset);
+                for (unsigned int i = 0; i < NV2A_VERTEXSHADER_CONSTANTS; ++i) {
+                    for (int j = 3; j >= 0; --j) {
+                        uint32_t c = ldl_le_p(vsh_const_ptr++);
+                        if (pg->vsh_constants[i][j] != c) {
+                            pg->vsh_constants[i][j] = c;
+                            pg->vsh_constants_dirty[i] = true;
+                        }
+                    }
+                }
+            }
         }
         if (val & NV_PGRAPH_CHANNEL_CTX_TRIGGER_WRITE_OUT) {
-            /* do stuff ... */
+            assert(context_address < memory_region_size(&d->ramin));
+
+            uint8_t *context_ptr = d->ramin_ptr + context_address;
+            uint32_t context_user = pgraph_reg_r(pg, NV_PGRAPH_CTX_USER);
+            stl_le_p((uint32_t *)context_ptr, context_user);
+
+            if (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D) {
+                assert(context_address + vsh_const_offset + vsh_const_size <=
+                       memory_region_size(&d->ramin));
+                uint32_t *vsh_const_ptr =
+                    (uint32_t *)(context_ptr + vsh_const_offset);
+                for (unsigned int i = 0; i < NV2A_VERTEXSHADER_CONSTANTS; ++i) {
+                    for (int j = 3; j >= 0; --j) {
+                        stl_le_p(vsh_const_ptr++, pg->vsh_constants[i][j]);
+                    }
+                }
+            }
+            memory_region_set_dirty(
+                &d->ramin, context_address,
+                (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D)
+                    ? vsh_const_offset + vsh_const_size
+                    : sizeof(context_user));
         }
 
         break;
@@ -319,9 +360,12 @@ bool pgraph_blit_gpu_fits(NV2AState *d, hwaddr dest_addr,
     ContextSurfaces2DState *cs = &d->pgraph.context_surfaces_2d;
     ImageBlitState *ib = &d->pgraph.image_blit;
 
-    if (ib->operation != NV09F_SET_OPERATION_SRCCOPY ||
-        cs->color_format == NV062_SET_COLOR_FORMAT_LE_X8R8G8B8 ||
-        cs->color_format == NV062_SET_COLOR_FORMAT_LE_X8R8G8B8_Z8R8G8B8 ||
+    if ((ib->operation != NV09F_SET_OPERATION_SRCCOPY &&
+         ib->operation != NV09F_SET_OPERATION_BLEND_AND) ||
+        /* a copy patches X8 alpha in RAM; a blend keeps the alpha */
+        (ib->operation == NV09F_SET_OPERATION_SRCCOPY &&
+         (cs->color_format == NV062_SET_COLOR_FORMAT_LE_X8R8G8B8 ||
+          cs->color_format == NV062_SET_COLOR_FORMAT_LE_X8R8G8B8_Z8R8G8B8)) ||
         ib->width == 0 || ib->height == 0 || cs->source_pitch != src_pitch ||
         cs->dest_pitch != dst_pitch ||
         ib->in_x + ib->width > src_width ||
@@ -368,6 +412,7 @@ void pgraph_init(NV2AState *d)
     pg->ctx_switch_subchannel = -1;
 
     pgraph_clear_dirty_reg_map(pg);
+    pgraph_vsh_carryover_reset(pg);
 }
 
 void pgraph_clear_dirty_reg_map(PGRAPHState *pg)
@@ -476,9 +521,20 @@ void pgraph_destroy(PGRAPHState *pg)
 {
     NV2AState *d = container_of(pg, NV2AState, pgraph);
 
+    pgraph_vsh_carryover_invalidate_cache(pg);
+
     if (pg->renderer->ops.finalize) {
        pg->renderer->ops.finalize(d);
     }
+
+#ifdef LIBRETRO
+    /* 8 MB each, and the core is loaded and unloaded many times over in one
+     * frontend */
+    for (int i = 0; i < NV2A_VERTEXSHADER_ATTRIBUTES; i++) {
+        g_free(pg->vertex_attributes[i].inline_buffer);
+        pg->vertex_attributes[i].inline_buffer = NULL;
+    }
+#endif
 
     qemu_mutex_destroy(&pg->lock);
 }
@@ -1160,6 +1216,9 @@ DEF_METHOD(NV097, FLIP_STALL)
         qatomic_inc(&xemu_lr_flip_phase[bucket]);
         qatomic_inc(&xemu_lr_flips);
         xemu_lr_flip_stall_start_ns = now;
+        /* Shift+F10: RenderDoc captures from this flip to the next */
+        extern void xemu_lr_renderdoc_flip(void);
+        xemu_lr_renderdoc_flip();
     }
 #endif
 }
@@ -2305,6 +2364,8 @@ DEF_METHOD_INC(NV097, SET_TRANSFORM_PROGRAM)
     assert(program_load < NV2A_MAX_TRANSFORM_PROGRAM_LENGTH);
     pg->program_data[program_load][slot%4] = parameter;
     pg->program_data_dirty = true;
+    pg->vsh_carry_cache_dirty = true;
+    pg->vsh_carry_scan_gen++;
 
     if (slot % 4 == 3) {
         PG_SET_MASK(NV_PGRAPH_CHEOPS_OFFSET,
@@ -3315,7 +3376,33 @@ DEF_METHOD(NV097, SET_SHADOW_DEPTH_FUNC)
 
 DEF_METHOD(NV097, SET_SHADER_STAGE_PROGRAM)
 {
+    /* xemu#3193: a stage turned on or off is rebound on the next draw
+     * (only while inactive stages are skipped, where that changes what is
+     * bound); the first time, every stage is */
+    static int last_skip;
+    const int skip = qatomic_read(&xemu_libretro_skip_inactive_stages);
+    bool was_active[NV2A_MAX_TEXTURES];
+
+    if (skip != last_skip) {
+        last_skip = skip;
+        for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+            pg->texture_dirty[i] = true;
+        }
+    }
+    if (!skip) {
+        pgraph_reg_w(pg, NV_PGRAPH_SHADERPROG, parameter);
+        return;
+    }
+
+    for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+        was_active[i] = pgraph_is_texture_stage_active(pg, i);
+    }
     pgraph_reg_w(pg, NV_PGRAPH_SHADERPROG, parameter);
+    for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+        if (pgraph_is_texture_stage_active(pg, i) != was_active[i]) {
+            pg->texture_dirty[i] = true;
+        }
+    }
 }
 
 DEF_METHOD(NV097, SET_DOT_RGBMAPPING)

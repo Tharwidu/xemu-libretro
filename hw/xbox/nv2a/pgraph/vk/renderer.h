@@ -155,15 +155,26 @@ typedef struct SurfaceBinding {
     /* The CPU access watch is disarmed: a guest write already left RAM the
      * truth (upload_pending), until the upload or a draw arms it again. */
     bool watch_off;
+    /* Reads are no longer watched, writes still are: a read found RAM
+     * current, and it stays so until a draw (pgraph_vk_surface_watch_on).
+     * Midtown Madness 3 read four small targets ~46,000 times a second, each
+     * a trap taking the renderer's lock (NNshi). */
+    bool reads_off;
     /* Guest CPU reads of this surface's RAM; consumed by the eviction
      * dead-writeback predicate (pgraph_writeback_dead). */
     unsigned int cpu_reads;
+    /* this target's resolution scale: the internal resolution, or 1 below
+     * the Upscaling Threshold */
+    unsigned int scale;
     /* Lazy writeback: eviction writeback owed, run only if a texture
      * load, CPU access or savevm reads that RAM (image kept meanwhile). */
     bool writeback_owed;
     /* In-place sampling: set while the image rests in SHADER_READ_ONLY
      * (sampled in place); a writer transitions it out and clears this. */
     bool in_shader_read;
+    /* a source of the render target being built on the GPU (surface.c,
+     * handoff_plan): its image is not recycled meanwhile */
+    bool handoff_src;
     /* submit_count when the borrow transition was recorded: while equal, the
      * image still rests in its attachment layout (open recording). */
     uint32_t borrow_submit;
@@ -271,7 +282,28 @@ typedef struct TextureBinding {
     /* In-place sampling: the image is the surface's own (never destroy it);
      * image_view is a private view on it, owned by this binding. */
     bool s2t_borrowed;
-    bool logo; /* doge mode: the SEGABOOT logo replaced */
+    /* The image comes from a render target (a surface copied, borrowed or
+     * its cube faces), not from RAM: Native 2D Sampling leaves it alone,
+     * whatever its scale (bloom buffers are small enough to stay at 1x
+     * under the Upscaling Threshold, NNshi) */
+    bool from_surface;
+    /* ... from a depth buffer at the internal resolution, read with
+     * PshState.zeta_pick */
+    bool zeta_scaled;
+    /* ... from a 32-bit depth buffer read as a Y16 image twice its width
+     * (zeta_y16_view): the shader reads it through y16Tex (PshState.zeta_y16)
+     * (NNshi: MM3's post-processing pass reads one half of each depth
+     * pixel) */
+    bool zeta_y16;
+    /* ... borrowed from a 24-bit fixed-point depth buffer: image_view is a
+     * view on its depth aspect, which the shader samples as a float (the
+     * normalized depth) instead of unpacking an X8_Y24 copy
+     * (PshState.zeta_direct; NNshi: Splinter Cell's shadow depth at 4x) */
+    bool zeta_direct;
+    /* a depth buffer read through a colour format: packed by a draw
+     * (pgraph_vk_zeta_pack_to_texture) at its last conversion, else copied
+     * through buffers (the profile's zeta-tex lines) */
+    bool zeta_packed;
     VkImageCreateInfo image_ci; /* creation parameters (image pool key) */
 } TextureBinding;
 
@@ -419,8 +451,12 @@ typedef struct VkSamplerCacheKey {
     uint8_t dimensionality;
     uint8_t levels;
     uint8_t min_mip, max_mip;
+    /* the format of a depth buffer's view sampled in place (zeta_direct),
+     * else 0: its border colour is a float, not the X8_Y24 copy's integer */
+    uint32_t view_format;
 } VkSamplerCacheKey;
 
+/* initial size; the table doubles when three quarters full */
 #define VK_SAMPLER_CACHE_SIZE 512
 
 typedef struct PGRAPHVkState {
@@ -438,6 +474,7 @@ typedef struct PGRAPHVkState {
     /* Vulkan 1.3 shaderDemoteToHelperInvocation enabled: SPIR-V 1.6 may
      * lower discard to OpDemoteToHelperInvocation. Else SPIR-V 1.5. */
     bool shader_demote;
+    bool cache_control; /* pipelineCreationCacheControl on */
     bool eds_extension_enabled;
     bool eds3_extension_enabled;
     bool vertex_input_dynamic_extension_enabled;
@@ -480,6 +517,7 @@ typedef struct PGRAPHVkState {
     VkPhysicalDevice physical_device;
     VkPhysicalDeviceFeatures enabled_physical_device_features;
     VkPhysicalDeviceProperties device_props;
+    uint32_t max_1d_compute_group_size;
     VkDevice device;
     VmaAllocator allocator;
     uint32_t allocator_last_submit_index;
@@ -615,6 +653,32 @@ typedef struct PGRAPHVkState {
     int descriptor_set_index;
 
     StorageBuffer storage_buffers[BUFFER_COUNT];
+    /* A buffer's depth and color views converted into each other on the
+     * GPU (surface.c, surface_kind_switch): one draw per switch that samples
+     * the old view and renders the new one. Pipelines by destination:
+     * 0 color B8G8R8A8, 1 depth D24S8, 2 depth D32S8, made on first use;
+     * the descriptor sets rotate, reset when every submission settled. */
+    struct {
+        VkRenderPass render_pass[5];
+        VkPipeline pipeline[5];
+        VkPipelineLayout pipeline_layout;
+        VkDescriptorSetLayout set_layout;
+        VkDescriptorPool pool;
+        VkDescriptorSet sets[256];
+        int set_index;
+        VkSampler sampler;
+        bool zeta_float; /* the device keeps depth as D32S8 */
+        /* NV09F BLEND_AND (blit.c): the source sampled at an offset and
+         * blended into the B8G8R8A8 destination by the beta constant */
+        VkRenderPass blend_render_pass;
+        VkPipeline blend_pipeline;
+        VkPipelineLayout blend_layout;
+        /* surface.c, handoff_remap: a B8G8R8A8 target's bytes taken into
+         * another one with a different layout (pitch, swizzle) on the GPU,
+         * in the blend render pass */
+        VkPipeline remap_pipeline;
+        VkPipelineLayout remap_layout;
+    } kind;
 
     MemorySyncRequirement vertex_ram_buffer_syncs[NV2A_VERTEXSHADER_ATTRIBUTES];
     size_t num_vertex_ram_buffer_syncs;
@@ -660,15 +724,29 @@ typedef struct PGRAPHVkState {
     /* Split samplers: sampler state leaves the image cache key; each
      * unit's sampler is resolved at bind time. */
     VkSampler texture_unit_sampler[NV2A_MAX_TEXTURES];
-    /* The renderer's samplers: a handful of distinct sampler states per
-     * game, tiny objects, never evicted (destroyed at finalize). */
-    struct {
+    /* The renderer's samplers, never evicted (destroyed at finalize): a
+     * sampler may still be in a descriptor set in flight. The key holds the
+     * LOD bias, border colour and mip range, so a long session can see more
+     * than a few hundred states; the table grows (LotR: The Return of the
+     * King, a full fixed table handed a draw another state's sampler). */
+    struct VkSamplerCacheEntry {
         bool used;
         VkSamplerCacheKey key;
         VkSampler sampler;
-    } sampler_cache[VK_SAMPLER_CACHE_SIZE];
+    } *sampler_cache;
+    unsigned sampler_cache_size;
     unsigned sampler_cache_n;
     TextureBinding dummy_texture;
+    /* Signed blending: the copy of the colour target the shader reads
+     * (blendDest, binding PSH_BLEND_DEST_BINDING), made before each draw
+     * that blends so */
+    struct {
+        VkImage image;
+        VmaAllocation allocation;
+        VkImageView view;
+        VkFormat format;
+        unsigned int width, height;
+    } blend_dest;
     bool texture_bindings_changed;
     uint64_t texture_binding_seq;
     /* VRAM ranges found dirty, newest last: a texture applies the ones it
@@ -679,18 +757,18 @@ typedef struct PGRAPHVkState {
     } dirty_log[512];
     uint64_t dirty_log_count;
     VkFormatProperties *texture_format_properties;
-    /* Formats already asked whether this device blits them (texture.c). */
-    struct {
-        VkFormat format;
-        bool ok;
-    } blit_formats[8];
-    int blit_formats_n;
 
     Lru shader_cache;
     ShaderBinding *shader_cache_entries;
     ShaderBinding *shader_binding;
     ShaderModuleInfo *quad_vert_module, *solid_frag_module;
     bool shader_bindings_changed;
+    /* The last draw was skipped, or drew with the generic variant, because a
+     * compile is in flight: the next one takes all its state anew. */
+    bool async_pending;
+    /* This draw's state is known from an earlier session (shaders.c): it
+     * is built in line, libraries included */
+    bool async_force_sync;
     bool use_push_constants_for_uniform_attrs;
 
     Lru shader_module_cache;
@@ -738,15 +816,6 @@ typedef struct PGRAPHVkState {
 
     uint32_t clear_parameter;
 
-    /* Native depth: native-size scratch images for zeta surface-to-texture
-     * copies, one per format and size; freed at finalize only, since
-     * in-flight submissions may use them. */
-    struct {
-        VkImage image;
-        VmaAllocation allocation;
-        VkFormat format;
-        unsigned int width, height;
-    } znative_scratch[4];
 
     /* Seed learning: the learnt shader seed is written back at
      * shutdown, on the pfifo thread. */
@@ -781,6 +850,17 @@ void pgraph_vk_insert_debug_marker(PGRAPHVkState *r, VkCommandBuffer cmd,
 void pgraph_vk_begin_debug_marker(PGRAPHVkState *r, VkCommandBuffer cmd,
                                   float color[4], const char *format, ...) G_GNUC_PRINTF(4, 5);
 void pgraph_vk_end_debug_marker(PGRAPHVkState *r, VkCommandBuffer cmd);
+
+// crumbs.c: breadcrumbs for the device lost report
+void pgraph_vk_crumbs_init(PGRAPHVkState *r);
+void pgraph_vk_crumbs_finalize(PGRAPHVkState *r);
+bool pgraph_vk_crumbs_on(void);
+void pgraph_vk_crumb(PGRAPHVkState *r, VkCommandBuffer cmd, const char *fmt,
+                     ...) G_GNUC_PRINTF(3, 4);
+void pgraph_vk_crumb_v(PGRAPHVkState *r, VkCommandBuffer cmd,
+                       const char *fmt, va_list ap);
+void pgraph_vk_crumbs_submit(PGRAPHVkState *r, uint32_t count,
+                             const VkSubmitInfo *submits);
 
 // instance.c
 void pgraph_vk_init_instance(PGRAPHState *pg, Error **errp);
@@ -859,15 +939,47 @@ void pgraph_vk_finalize_surfaces(PGRAPHState *pg);
 void pgraph_vk_surface_flush(NV2AState *d);
 void pgraph_vk_process_pending_downloads(NV2AState *d);
 void pgraph_vk_surface_download_if_dirty(NV2AState *d, SurfaceBinding *surface);
+bool pgraph_vk_zeta_pack_to_texture(PGRAPHState *pg, SurfaceBinding *src,
+                                    VkImage dst_image, VkFormat dst_format,
+                                    VkImageLayout dst_layout, unsigned int w,
+                                    unsigned int h);
 SurfaceBinding *pgraph_vk_surface_get_within(NV2AState *d, hwaddr addr);
 void pgraph_vk_wait_for_surface_download(SurfaceBinding *e);
 void pgraph_vk_download_dirty_surfaces(NV2AState *d);
-void pgraph_vk_download_surfaces_in_range_if_dirty(PGRAPHState *pg, hwaddr start, hwaddr size);
+/* true when a surface over the range was written back */
+bool pgraph_vk_download_surfaces_in_range_if_dirty(PGRAPHState *pg, hwaddr start, hwaddr size);
 void pgraph_vk_upload_surface_data(NV2AState *d, SurfaceBinding *surface,
                                    bool force);
+/* For the profile: where surface downloads and uploads are asked for. Each
+ * call notes its caller; the definitions are named in parentheses, so
+ * these do not expand there. */
+extern __thread const char *vk_surf_site_func;
+extern __thread int vk_surf_site_line;
+#define VK_SURF_SITE() \
+    (vk_surf_site_func = __func__, vk_surf_site_line = __LINE__)
+#define pgraph_vk_surface_download_if_dirty(d, s) \
+    (VK_SURF_SITE(), (pgraph_vk_surface_download_if_dirty)(d, s))
+#define pgraph_vk_download_surfaces_in_range_if_dirty(pg, start, size) \
+    (VK_SURF_SITE(), \
+     (pgraph_vk_download_surfaces_in_range_if_dirty)(pg, start, size))
+#define pgraph_vk_upload_surface_data(d, s, force) \
+    (VK_SURF_SITE(), (pgraph_vk_upload_surface_data)(d, s, force))
 void pgraph_vk_surface_update(NV2AState *d, bool upload, bool color_write,
                               bool zeta_write);
 SurfaceBinding *pgraph_vk_surface_get(NV2AState *d, hwaddr addr);
+SurfaceBinding *pgraph_vk_surface_create_like(NV2AState *d,
+                                              const SurfaceBinding *src,
+                                              hwaddr dma_address,
+                                              hwaddr addr, unsigned int pitch);
+SurfaceBinding *pgraph_vk_surface_get_parked(NV2AState *d, hwaddr addr,
+                                             hwaddr len);
+SurfaceBinding *pgraph_vk_surface_newest_owed(NV2AState *d, hwaddr addr,
+                                              hwaddr len);
+SurfaceBinding *pgraph_vk_surface_build_parked(NV2AState *d,
+                                               const SurfaceBinding *like);
+SurfaceBinding *pgraph_vk_surface_build_from(NV2AState *d,
+                                             const SurfaceBinding *like,
+                                             bool live_ok);
 void pgraph_vk_set_surface_dirty(PGRAPHState *pg, bool color, bool zeta);
 void pgraph_vk_surface_watch_on(SurfaceBinding *surface);
 void pgraph_vk_set_surface_scale_factor(NV2AState *d, unsigned int scale);
@@ -892,6 +1004,17 @@ void pgraph_vk_unpack_depth_stencil(PGRAPHState *pg, SurfaceBinding *surface,
                                     VkCommandBuffer cmd, VkBuffer src,
                                     VkBuffer dst);
 
+// surface.c
+bool pgraph_vk_kind_needs_finish(PGRAPHVkState *r);
+bool pgraph_vk_surface_blend_ok(PGRAPHVkState *r, const SurfaceBinding *src,
+                                const SurfaceBinding *dst);
+void pgraph_vk_surface_blend_blit(PGRAPHState *pg, SurfaceBinding *src,
+                                  SurfaceBinding *dst, unsigned int in_x,
+                                  unsigned int in_y, unsigned int out_x,
+                                  unsigned int out_y, unsigned int w,
+                                  unsigned int h, float beta);
+void pgraph_vk_kind_finish_complete(PGRAPHVkState *r);
+
 // display.c
 void pgraph_vk_init_display(PGRAPHState *pg);
 void pgraph_vk_finalize_display(PGRAPHState *pg);
@@ -912,7 +1035,9 @@ void pgraph_vk_shader_seed_writeback(PGRAPHState *pg);
 void pgraph_vk_update_descriptor_sets(PGRAPHState *pg);
 void pgraph_vk_uniform_sources_invalidate(PGRAPHVkState *r);
 
-void pgraph_vk_bind_shaders(PGRAPHState *pg);
+bool pgraph_vk_async_pipelines(PGRAPHVkState *r);
+bool pgraph_vk_bind_shaders(PGRAPHState *pg);
+bool pgraph_vk_bind_sibling_shader(PGRAPHState *pg);
 void pgraph_vk_prewarm_shaders(NV2AState *d);
 void pgraph_vk_ref_state_modules(PGRAPHVkState *r, const ShaderState *st,
                                  ShaderModuleInfo **geom,
@@ -922,6 +1047,7 @@ void pgraph_vk_ref_state_modules(PGRAPHVkState *r, const ShaderState *st,
 #define VSH_UBO_BINDING 0
 #define PSH_UBO_BINDING 1
 #define PSH_TEX_BINDING 2
+#define PSH_BLEND_DEST_BINDING (PSH_TEX_BINDING + NV2A_MAX_TEXTURES)
 
 // reports.c
 void pgraph_vk_init_reports(PGRAPHState *pg);

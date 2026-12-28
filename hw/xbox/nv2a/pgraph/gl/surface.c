@@ -383,6 +383,7 @@ static void s2t_pass_state(PGRAPHGLState *r)
     glDisable(GL_DITHER);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
+    glDisable(GL_COLOR_LOGIC_OP);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
@@ -773,6 +774,13 @@ static void surface_access_callback(void *opaque, MemoryRegion *mr, hwaddr addr,
     nv2a_pgraph_lock_ext(d);
 
     PGRAPHGLState *r = d->pgraph.gl_renderer_state;
+    if (!r) {
+        /* The renderer is gone (a switch, the content's end) and its callbacks
+         * with it, but the vCPU has yet to take them off its list: device DMA
+         * still comes here. */
+        qemu_mutex_unlock(&d->pgraph.lock);
+        return;
+    }
     bool wait_for_downloads = false;
 
     SurfaceBinding *surface;
@@ -1445,6 +1453,30 @@ void pgraph_gl_parked_materialize_range(NV2AState *d, hwaddr start,
             parked_destroy(d, s);
         }
     }
+}
+
+/* Vertices read from RAM a surface was drawn into: its owed and dirty
+ * contents written back first (upstream bf45c03). The range is marked dirty
+ * for the vertex buffer too, which the write-back alone does not do. */
+bool pgraph_gl_download_surfaces_in_range_if_dirty(PGRAPHState *pg,
+                                                   hwaddr start, hwaddr size)
+{
+    NV2AState *d = container_of(pg, NV2AState, pgraph);
+    PGRAPHGLState *r = pg->gl_renderer_state;
+    bool downloaded = false;
+
+    pgraph_gl_parked_materialize_range(d, start, size);
+    SurfaceBinding *surface;
+    QTAILQ_FOREACH(surface, &r->surfaces, entry) {
+        if (surface->draw_dirty &&
+            check_surface_overlaps_range(surface, start, size)) {
+            pgraph_gl_surface_download_if_dirty(d, surface);
+            memory_region_set_client_dirty(d->vram, surface->vram_addr,
+                                           surface->size, DIRTY_MEMORY_NV2A);
+            downloaded = true;
+        }
+    }
+    return downloaded;
 }
 
 /* Feed a re-created binding straight from the parked read-back: the PBO holds
@@ -2853,6 +2885,9 @@ void pgraph_gl_finalize_surfaces(PGRAPHState *pg)
     flush_surfaces(d);
     glDeleteFramebuffers(1, &r->gl_framebuffer);
     r->gl_framebuffer = 0;
+    glDeleteTextures(1, &r->gl_blend_dest);
+    r->gl_blend_dest = 0;
+    r->blend_dest_w = r->blend_dest_h = 0;
     glDeleteFramebuffers(1, &r->gl_fb_util);
     r->gl_fb_util = 0;
     for (unsigned i = 0; i < r->fb_cache_n; i++) {

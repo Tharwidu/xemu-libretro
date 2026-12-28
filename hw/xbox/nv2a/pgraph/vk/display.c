@@ -266,16 +266,7 @@ static const char *display_frag_glsl =
 #endif
     "    out_Color.rgba = texture(tex, tex_coord);\n"
     "    if (pvideo_enable) {\n"
-#ifdef LIBRETRO
-    /* The frame goes to RetroArch as drawn, top row first, without the flip
-     * for GL above: the overlay's screen position is gl_FragCoord as it is.
-     * Turned over like the frame's in standalone, the video overlay's FMVs
-     * came out upside down (Forza Motorsport, KOTOR, GTA SA; NNshi,
-     * XieTieqiang #2) */
-    "        vec2 screen_coord = gl_FragCoord.xy * pvideo_scale.z;\n"
-#else
     "        vec2 screen_coord = vec2(gl_FragCoord.x, display_size.y - gl_FragCoord.y) * pvideo_scale.z;\n"
-#endif
     "        vec4 output_region = vec4(pvideo_pos.xy, pvideo_pos.xy + pvideo_pos.zw);\n"
     "        bvec4 clip = bvec4(lessThan(screen_coord, output_region.xy),\n"
     "                           greaterThan(screen_coord, output_region.zw));\n"
@@ -1057,12 +1048,34 @@ static void update_uniforms(PGRAPHState *pg, SurfaceBinding *surface)
             GET_MASK(pvideo->color_key, NV_PVIDEO_COLOR_KEY_RED) / 255.0,
             GET_MASK(pvideo->color_key, NV_PVIDEO_COLOR_KEY_GREEN) / 255.0,
             GET_MASK(pvideo->color_key, NV_PVIDEO_COLOR_KEY_BLUE) / 255.0);
+#ifdef LIBRETRO
+        /* The frame goes to RetroArch as drawn, top row first, without the
+         * GL flip, but the shader (left as standalone has it: changing its
+         * text made AMD RDNA4 draw garbage, XieTieqiang #2) places the
+         * overlay at display_size.y - gl_FragCoord.y. The overlay's
+         * position and its reading direction are turned over here instead,
+         * so it lands where gl_FragCoord.y puts it: else the video
+         * overlay's FMVs came out upside down (Forza Motorsport, KOTOR, GTA
+         * SA; NNshi, XieTieqiang #2) */
+        {
+            float z = 1.0f / surface->scale;
+            float flip_y = r->display.height * z - pvideo->out_y -
+                           pvideo->out_height;
+            uniform2f(l, uniform_index(l, "pvideo_in_pos"), pvideo->in_s / 16.f,
+                      pvideo->in_t / 8.f + pvideo->out_height * pvideo->scale_y);
+            uniform4f(l, uniform_index(l, "pvideo_pos"), pvideo->out_x, flip_y,
+                      pvideo->out_width, pvideo->out_height);
+            uniform4f(l, uniform_index(l, "pvideo_scale"), pvideo->scale_x,
+                      -pvideo->scale_y, z, 1.0);
+        }
+#else
         uniform2f(l, uniform_index(l, "pvideo_in_pos"), pvideo->in_s / 16.f,
                   pvideo->in_t / 8.f);
         uniform4f(l, uniform_index(l, "pvideo_pos"), pvideo->out_x,
                   pvideo->out_y, pvideo->out_width, pvideo->out_height);
         uniform4f(l, uniform_index(l, "pvideo_scale"), pvideo->scale_x,
-                  pvideo->scale_y, 1.0f / pg->surface_scale_factor, 1.0);
+                  pvideo->scale_y, 1.0f / surface->scale, 1.0);
+#endif
     }
 }
 
@@ -1356,16 +1369,21 @@ static void copy_display_to_frame(PGRAPHState *pg, VkCommandBuffer cmd)
                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                         VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-    /* Crop Vertical Overscan: the same lines off the top and the bottom,
-     * the rest stretched to the full height */
-    const int crop = (int)disp->height *
-                     qatomic_read(&xemu_libretro_overscan_crop) / 480;
-    if (crop > 0 && 2 * crop < (int)disp->height) {
+    /* Crop Vertical Overscan: the same lines off the top and the bottom (and
+     * columns off the left and the right), the rest stretched to the frame */
+    const int ox = qatomic_read(&xemu_libretro_overscan_crop_x);
+    const int oy = qatomic_read(&xemu_libretro_overscan_crop_y);
+    const int cx = (ox & 0xffff) ? (int)disp->width * (ox >> 16) /
+                                   (ox & 0xffff) : 0;
+    const int cy = (oy & 0xffff) ? (int)disp->height * (oy >> 16) /
+                                   (oy & 0xffff) : 0;
+    if ((cx > 0 || cy > 0) && 2 * cx < (int)disp->width &&
+        2 * cy < (int)disp->height) {
         VkImageBlit blit = {
             .srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
             .srcSubresource.layerCount = 1,
-            .srcOffsets = { { 0, crop, 0 },
-                            { disp->width, disp->height - crop, 1 } },
+            .srcOffsets = { { cx, cy, 0 },
+                            { disp->width - cx, disp->height - cy, 1 } },
             .dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
             .dstSubresource.layerCount = 1,
             .dstOffsets = { { 0, 0, 0 }, { disp->width, disp->height, 1 } },
@@ -1758,6 +1776,14 @@ void pgraph_vk_finalize_display(PGRAPHState *pg)
     destroy_frame_images(pg);
     destroy_crosshair_buffer(pg->vk_renderer_state);
     destroy_readback_buffer(pg->vk_renderer_state);
+    if (lr_readback.enabled) {
+        qemu_mutex_lock(&lr_readback.lock);
+        g_free(lr_readback.pixels);
+        lr_readback.pixels = NULL;
+        lr_readback.pixels_px = 0;
+        lr_readback.width = lr_readback.height = 0;
+        qemu_mutex_unlock(&lr_readback.lock);
+    }
 #endif
 
     destroy_surface_sampler(pg);
@@ -1782,6 +1808,37 @@ void pgraph_vk_render_display(PGRAPHState *pg)
         !surface->height) {
         return;
     }
+    /* for the overlay's fourth line: the shown frame, and the game's frame
+     * scaled into it this frame (kept 30 frames without one) */
+    pg->display_fb_size = MAX(surface->width, surface->height);
+    pg->display_fb_addr = surface->vram_addr;
+    pg->display_fb_w = surface->width;
+    pg->display_fb_h = surface->height;
+    if (pg->scene_src_frame) {
+        pg->scene_src = pg->scene_src_frame;
+        pg->scene_src_frame = 0;
+        pg->scene_src_age = 0;
+    } else if (pg->scene_src && ++pg->scene_src_age > 30) {
+        pg->scene_src = 0;
+    }
+#ifdef LIBRETRO
+    {
+        /* the overlay's fourth line, every 20 frames */
+        extern unsigned int xemu_libretro_osd_fb;
+        static unsigned int n;
+        if (n++ % 20 == 0) {
+            /* the game's own frame when it scales one into the shown
+             * frame, else the shown frame */
+            unsigned int src = pg->scene_src;
+            bool big = src && (src >> 16) * 4 > surface->width * 3 &&
+                       (src & 0xffff) * 4 > surface->height * 3;
+            __atomic_store_n(&xemu_libretro_osd_fb,
+                             big ? src :
+                                 surface->width << 16 | surface->height,
+                             __ATOMIC_RELAXED);
+        }
+    }
+#endif
 
     unsigned int width = 0, height = 0;
     d->vga.get_resolution(&d->vga, (int *)&width, (int *)&height);
@@ -1798,7 +1855,8 @@ void pgraph_vk_render_display(PGRAPHState *pg)
     if (width > surface->width)   width  = surface->width;
     if (height > surface->height) height = surface->height;
 
-    pgraph_apply_scaling_factor(pg, &width, &height);
+    width *= surface->scale;
+    height *= surface->scale;
 
     PGRAPHVkDisplayState *disp = &r->display;
     if (!disp->image || disp->width != width || disp->height != height) {

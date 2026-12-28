@@ -11,6 +11,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#include "qemu/timer.h"
 #include "qemu/thread.h"
 #include "system/system.h"
 #include "system/runstate.h"
@@ -20,6 +21,8 @@
 #include "libretro-state.h"
 #include "ui/console.h"
 #include "hw/xbox/nv2a/nv2a.h"
+#include "qemu/cpu-boost.h"
+#include "hw/xbox/nv2a/debug.h"
 #include "hw/xbox/xemu-anisotropy.h"
 #include "hw/xbox/chihiro/chihiro.h"
 #include "libretro-crosshair.h"
@@ -27,6 +30,7 @@
 #include "system/blockdev.h"
 #include "system/block-backend.h"
 #include "block/block.h"
+#include "block/chd-disc.h"
 #include "block/snapshot.h"
 #include "block/graph-lock.h"
 #include "qobject/qdict.h"
@@ -34,10 +38,19 @@
 #include <zlib.h>
 #include "ui/libretro-widescreen-titles.h"
 #include "ui/libretro-overscan-titles.h"
+#include "ui/libretro-fog-carry-titles.h"
 #include "ui/libretro-xdb-titles.h"
 #include "ui/libretro-osd.h"
 #include "xemu-xbe.h"
 #include "qemu/bswap.h"
+#include "hw/core/cpu.h"
+#include "hw/pci/pci_device.h"
+#include "block/thread-pool.h"
+#include "chardev/char.h"
+#include "net/net.h"
+#include "qemu/job.h"
+#include "qemu/rcu.h"
+#include "exec/cpu-common.h"
 #include "data/xbox_hdd.qcow2.h"
 
 #include <epoxy/gl.h>
@@ -54,6 +67,7 @@
 #include "libretro_core_options.h"
 #include "xemu-settings.h"
 #include "xemu-version.h"
+#include "target/i386/direct/xd.h"
 
 /* ========================================================================= */
 /* Libretro callback storage                                                 */
@@ -166,6 +180,7 @@ static bool ra_vk_funcs_resolved = false;
 /* Standalone GL for VK renderer's internal GL interop (PFIFO thread) */
 typedef struct _GloContext GloContext;
 extern GloContext *glo_context_create(void);
+extern void glo_context_destroy(GloContext *context);
 extern void glo_set_current(GloContext *context);
 /* Software frame output (gloffscreen_libretro.c) */
 extern void libretro_gl_enter(GloContext *context);
@@ -204,8 +219,11 @@ enum {
     SNAPSHOT_NONE = 0,
     SNAPSHOT_SAVE,
     SNAPSHOT_LOAD,
+    SNAPSHOT_LOAD_REFUSED,
 };
 static volatile int snapshot_request = SNAPSHOT_NONE;
+static void load_pending_state(void);
+static void drop_pending_state(void);
 /* The frontend's buffer the request saves into or loads from */
 static void *snapshot_buf;
 static size_t snapshot_len;
@@ -223,40 +241,280 @@ static bool snapshot_sem_initialized = false;
 static char opt_bootrom_path[4096] = "";
 static char opt_bios_path[4096] = "";
 static char opt_hdd_path[4096] = "";
+/* The running game's cache image, system/xemu/cache/<content name>.qcow2:
+ * its cache partitions X, Y and Z live there instead of in the common hard
+ * disk (system/vl.c, block/xbox-split.c); empty for the dashboard */
+char xemu_libretro_hdd_cache_path[4096] = "";
 /* Trim HDD on Close (hdd_trim) */
 static bool opt_hdd_trim = false;
-/* Performance Overlay (ui/libretro-osd.h) */
+/* Profiler (F10) (ui/libretro-osd.h) */
 static bool opt_internal_fps = false;
 #include "ui/libretro-prof.h"
 static void prof_log(const char *fmt, ...);
 /* The vCPU profiler runs while the overlay is on (retro_run) */
 static bool prof_running;
+
+/* The renderer's counters summed while the profiler was on (profile.c),
+ * appended to the profile's file: how often the pusher synced with the host
+ * GPU and why, texture uploads, surface downloads and the like */
+static int64_t nv2a_totals_start_us;
+static void nv2a_totals_reset(void)
+{
+    extern uint64_t nv2a_profile_totals[NV2A_PROF__COUNT];
+    memset(nv2a_profile_totals, 0, sizeof(nv2a_profile_totals));
+    nv2a_totals_start_us = g_get_monotonic_time();
+    nv2a_s2t_miss_reset();
+}
+/* Frame pacing while the profiler is on (NNshi, Skip TLB microstutter): the
+ * time of every guest flip (PFIFO thread) and, for every host frame
+ * (retro_run), its time and how many new guest frames it showed. One store
+ * each into arrays made once; written to the profile's file at the end. */
+#define PACE_MAX 65536
+static int64_t *pace_flip_us, *pace_host_us;
+static uint8_t *pace_host_new;
+/* per host frame: when retro_run began, and how long its wait for the
+ * guest's vblank (and flip) and the renderer's sync took */
+static int64_t *pace_host_entry;
+static int32_t *pace_host_vwait, *pace_host_sync;
+static int64_t pace_cur_entry, pace_cur_vwait, pace_cur_sync;
+static uint32_t pace_flip_n, pace_host_n;
+static int64_t pace_start_us;
+static void pace_reset(void)
+{
+    if (!pace_flip_us) {
+        pace_flip_us = g_new(int64_t, PACE_MAX);
+        pace_host_us = g_new(int64_t, PACE_MAX);
+        pace_host_new = g_new(uint8_t, PACE_MAX);
+        pace_host_entry = g_new(int64_t, PACE_MAX);
+        pace_host_vwait = g_new(int32_t, PACE_MAX);
+        pace_host_sync = g_new(int32_t, PACE_MAX);
+    }
+    __atomic_store_n(&pace_flip_n, 0, __ATOMIC_RELAXED);
+    pace_host_n = 0;
+    pace_start_us = g_get_monotonic_time();
+}
+/* Debug > Profiler: Frame Pacing, taken when the profiler comes on */
+static bool pace_on;
+static void pace_flip(int64_t now_us)
+{
+    const uint32_t i = __atomic_load_n(&pace_flip_n, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&pace_on, __ATOMIC_RELAXED) && pace_flip_us && i < PACE_MAX) {
+        pace_flip_us[i] = now_us;
+        __atomic_store_n(&pace_flip_n, i + 1, __ATOMIC_RELEASE);
+    }
+}
+static void pace_host(int64_t now_us, uint64_t new_frames)
+{
+    if (__atomic_load_n(&pace_on, __ATOMIC_RELAXED) && pace_host_us && pace_host_n < PACE_MAX) {
+        pace_host_us[pace_host_n] = now_us;
+        pace_host_new[pace_host_n] = new_frames > 255 ? 255 : (uint8_t)new_frames;
+        pace_host_entry[pace_host_n] = pace_cur_entry;
+        pace_host_vwait[pace_host_n] = (int32_t)pace_cur_vwait;
+        pace_host_sync[pace_host_n] = (int32_t)pace_cur_sync;
+        pace_host_n++;
+    }
+}
+static void pace_hist(FILE *f, const char *what, const int64_t *t, uint32_t n)
+{
+    unsigned int hist[52] = { 0 };
+    int64_t gap[10] = { 0 }, at[10] = { 0 };
+    for (uint32_t i = 1; i < n; i++) {
+        const int64_t d = t[i] - t[i - 1];
+        hist[d >= 50000 ? 51 : d / 1000]++;
+        for (int k = 0; k < 10; k++) {
+            if (d > gap[k]) {
+                memmove(gap + k + 1, gap + k, (9 - k) * sizeof(*gap));
+                memmove(at + k + 1, at + k, (9 - k) * sizeof(*at));
+                gap[k] = d;
+                at[k] = t[i - 1] - pace_start_us;
+                break;
+            }
+        }
+    }
+    fprintf(f, "# %s: %u, interval histogram (ms: count)\n", what, n);
+    for (int b = 0; b < 52; b++) {
+        if (hist[b]) {
+            char range[16];
+            snprintf(range, sizeof(range), b == 51 ? ">=50" : "%d-%d", b, b + 1);
+            fprintf(f, "%s %s %u\n", what, range, hist[b]);
+        }
+    }
+    fprintf(f, "# %s: longest intervals (ms, at s into the run)\n", what);
+    for (int k = 0; k < 10 && gap[k]; k++) {
+        fprintf(f, "%s gap %.2f at %.3f\n", what, gap[k] / 1000.0, at[k] / 1e6);
+    }
+}
+static void pace_dump(const char *path)
+{
+    if (!path || !*path || !pace_flip_us || !__atomic_load_n(&pace_on, __ATOMIC_RELAXED)) {
+        return;
+    }
+    FILE *f = g_fopen(path, "a");
+    if (!f) {
+        return;
+    }
+    const uint32_t nf = __atomic_load_n(&pace_flip_n, __ATOMIC_ACQUIRE);
+    const uint32_t nh = pace_host_n;
+    pace_hist(f, "flip", pace_flip_us, nf);
+    pace_hist(f, "host", pace_host_us, nh);
+    /* how many host frames each guest frame stayed on screen: a 20 fps
+     * game evenly paced is all 3, a doubled or cut frame shows as a 4 or
+     * a 2 next to it; a guest frame replaced in the same host frame as it
+     * came was never shown (0). The first and the last shown frame are
+     * left out, the run cuts them (NNshi) */
+    unsigned int on_screen[7] = { 0 };
+    uint32_t shown = 0;
+    bool started = false;
+    for (uint32_t i = 0; i < nh; i++) {
+        const unsigned int nw = pace_host_new[i];
+        if (nw == 0) {
+            shown++;
+            continue;
+        }
+        if (started) {
+            on_screen[MIN(shown, 6)]++;
+        }
+        if (nw > 1) {
+            on_screen[0] += nw - 1;
+        }
+        started = true;
+        shown = 1;
+    }
+    fprintf(f, "# guest frames by host frames on screen: 0: %u, 1: %u, 2: %u, 3: %u, "
+            "4: %u, 5: %u, 6+: %u\n", on_screen[0], on_screen[1], on_screen[2],
+            on_screen[3], on_screen[4], on_screen[5], on_screen[6]);
+    /* every frame, for plotting: us since the profiler came on */
+    fprintf(f, "# every guest flip: flip <us>\n");
+    for (uint32_t i = 0; i < nf; i++) {
+        fprintf(f, "flip %" PRId64 "\n", pace_flip_us[i] - pace_start_us);
+    }
+    fprintf(f, "# every host frame: host <us> <new guest frames> <retro_run start us> "
+            "<vblank+flip wait us> <renderer sync us>\n");
+    for (uint32_t i = 0; i < nh; i++) {
+        fprintf(f, "host %" PRId64 " %u %" PRId64 " %d %d\n", pace_host_us[i] - pace_start_us,
+                pace_host_new[i], pace_host_entry[i] - pace_start_us,
+                pace_host_vwait[i], pace_host_sync[i]);
+    }
+    fclose(f);
+}
+
+/* Debug > Profiler: Renderer Counters */
+static bool opt_prof_counters;
+/* Debug > Profiler: Frame Pacing and Profiler: vCPU */
+static bool opt_prof_pacing, opt_prof_vcpu;
+/* Profiler: Game Cache Disk (block/xbox-split.c counts) */
+static bool opt_prof_hdd;
+extern int xbox_split_stats_on;
+extern uint64_t xbox_split_stats[3][4];
+
+static void hdd_stats_start(void)
+{
+    memset(xbox_split_stats, 0, sizeof(xbox_split_stats));
+    qatomic_set(&xbox_split_stats_on, opt_prof_hdd);
+}
+
+/* What the game did with its cache partitions while the profiler ran: much
+ * read where its image holds nothing (never written) means it did not find
+ * the cache it wrote before, and writes it anew (NNshi's question) */
+static void hdd_stats_dump(const char *path)
+{
+    static const char *const part[] = { "X", "Y", "Z" };
+    if (!qatomic_read(&xbox_split_stats_on)) {
+        return;
+    }
+    qatomic_set(&xbox_split_stats_on, 0);
+    if (!path || !*path) {
+        return;
+    }
+    FILE *f = g_fopen(path, "a");
+    if (!f) {
+        return;
+    }
+    fprintf(f, "# game cache disk (%s), MB over the run: read, read where "
+               "the image holds nothing (never written), written, zeroed\n",
+            xemu_libretro_hdd_cache_path[0] ? xemu_libretro_hdd_cache_path
+                                            : "the common disk's own X/Y/Z");
+    for (int i = 0; i < 3; i++) {
+        uint64_t *v = xbox_split_stats[i];
+        fprintf(f, "hdd %s read %.1f fresh %.1f written %.1f zeroed %.1f\n",
+                part[i], __atomic_load_n(&v[0], __ATOMIC_RELAXED) / 1048576.0,
+                __atomic_load_n(&v[1], __ATOMIC_RELAXED) / 1048576.0,
+                __atomic_load_n(&v[2], __ATOMIC_RELAXED) / 1048576.0,
+                __atomic_load_n(&v[3], __ATOMIC_RELAXED) / 1048576.0);
+    }
+    fclose(f);
+}
+
+static void nv2a_totals_dump(const char *path)
+{
+    extern uint64_t nv2a_profile_totals[NV2A_PROF__COUNT];
+    if (!path || !*path || !nv2a_totals_start_us) {
+        return;
+    }
+    FILE *f = g_fopen(path, "a");
+    if (!f) {
+        return;
+    }
+    const double s = (g_get_monotonic_time() - nv2a_totals_start_us) / 1e6;
+    if (opt_prof_counters) {
+        fprintf(f, "# renderer counters, per second over %.1f s\n", s);
+        for (int i = 0; i < NV2A_PROF__COUNT; i++) {
+            if (nv2a_profile_totals[i]) {
+                fprintf(f, "nv2a %s %.1f\n",
+                        nv2a_profile_get_counter_name(i),
+                        nv2a_profile_totals[i] / s);
+            }
+        }
+    }
+    nv2a_s2t_miss_dump(f);
+    fclose(f);
+}
 unsigned int xemu_libretro_osd_fps100;
 unsigned int xemu_libretro_osd_guest_fps100;
 unsigned int xemu_libretro_osd_idle100;
+unsigned int xemu_libretro_osd_fb;
+unsigned int xemu_libretro_osd_draws;
 /* hw/xbox/nv2a/pfifo.c: the PFIFO thread's waits for work while on */
 extern bool xemu_lr_nv2a_idle_track;
 extern int64_t xemu_lr_nv2a_idle_ns;
 
+/* Since the profiler came on: flips, their render time and the first and
+ * last flip's time (the PFIFO thread writes, retro_run reads at the end) */
+static int64_t osd_run_start_ns, osd_run_last_ns, osd_run_flips,
+               osd_run_render_us, osd_run_draws;
+
 /* Runs on the PFIFO thread, at each guest frame's flip */
-void xemu_libretro_osd_frame(int64_t render_us)
+void xemu_libretro_osd_frame(int64_t render_us, unsigned int draws)
 {
     static int64_t ring[60];
     static unsigned int n, w, since;
     static int64_t idle_start;
+    static uint64_t draw_sum;
+    static unsigned int draw_frames;
     if (!__atomic_load_n(&opt_internal_fps, __ATOMIC_RELAXED)) {
         n = w = since = 0;
+        draw_sum = draw_frames = 0;
         __atomic_store_n(&xemu_lr_nv2a_idle_track, false, __ATOMIC_RELAXED);
         __atomic_store_n(&xemu_libretro_osd_fps100, 0, __ATOMIC_RELAXED);
         return;
     }
-    /* NV2A idle: from the moment the overlay is turned on, each time anew */
+    /* NV2A idle: from the moment the profiler is turned on, each time anew */
     const int64_t now_ns = g_get_monotonic_time() * 1000;
     if (!__atomic_load_n(&xemu_lr_nv2a_idle_track, __ATOMIC_RELAXED)) {
         __atomic_store_n(&xemu_lr_nv2a_idle_ns, 0, __ATOMIC_RELAXED);
         idle_start = now_ns;
         __atomic_store_n(&xemu_lr_nv2a_idle_track, true, __ATOMIC_RELAXED);
+        __atomic_store_n(&osd_run_start_ns, now_ns, __ATOMIC_RELAXED);
+        __atomic_store_n(&osd_run_flips, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&osd_run_render_us, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&osd_run_draws, 0, __ATOMIC_RELAXED);
     }
+    /* the whole run, for the profile's header (osd_run_summary) */
+    __atomic_add_fetch(&osd_run_flips, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&osd_run_render_us, render_us > 0 ? render_us : 0,
+                       __ATOMIC_RELAXED);
+    __atomic_store_n(&osd_run_last_ns, now_ns, __ATOMIC_RELAXED);
+    pace_flip(now_ns / 1000);
     if (now_ns > idle_start) {
         const int64_t idle = __atomic_load_n(&xemu_lr_nv2a_idle_ns, __ATOMIC_RELAXED);
         __atomic_store_n(&xemu_libretro_osd_idle100,
@@ -268,11 +526,18 @@ void xemu_libretro_osd_frame(int64_t render_us)
     if (n < ARRAY_SIZE(ring)) {
         n++;
     }
+    __atomic_add_fetch(&osd_run_draws, draws, __ATOMIC_RELAXED);
+    draw_sum += draws;
+    draw_frames++;
     /* every 20 frames, and right away when it starts */
     if (++since < 20 && n > 1) {
         return;
     }
     since = 0;
+    __atomic_store_n(&xemu_libretro_osd_draws,
+                     (unsigned int)((draw_sum + draw_frames / 2) / draw_frames),
+                     __ATOMIC_RELAXED);
+    draw_sum = draw_frames = 0;
     int64_t sum = 0;
     for (unsigned int i = 0; i < n; i++) {
         sum += ring[i];
@@ -303,14 +568,21 @@ bool xemu_libretro_has_xbe_patches(const char *image);
 static int  opt_memory_mb = 64;
 static bool opt_skip_boot_anim = true;
 static bool opt_hard_fpu = true;
-/* The fork's CPU boost and smooth first play (Tovarichtch/xemu), on by
- * default there */
+/* The fork's CPU boost (Tovarichtch/xemu), on by default there. Its smooth
+ * first play (shader seeding) is always on: no case for turning it off
+ * (NNshi). */
 static bool opt_cpu_boost = true;
-static bool opt_smooth_first_play = true;
 static bool opt_chihiro_freeplay = true;
 /* Video > Vulkan Fast Paths: which of the renderer's fast-path features the
  * shared device may get (xemu_vk_create_device) */
 static bool opt_vk_gpl = false, opt_vk_dynamic = true;
+/* Debug > Vulkan: Device Lost Report, taken when the device is made */
+static bool opt_vk_lost_report;
+/* Debug > Vulkan: Internal Queue: RetroArch's queue instead of one of its own */
+static bool opt_vk_frontend_queue;
+/* Vulkan Fast Paths Auto: decided by the GPU's vendor when the device is
+ * made (above) */
+static bool opt_vk_auto = true;
 static int opt_chihiro_ffb = 100; /* percent, 0 = off */
 extern bool libretro_chihiro_aim_stick;   /* libretro-chihiro.c */
 extern float libretro_chihiro_aim_speed;
@@ -322,18 +594,21 @@ extern int libretro_chihiro_steering_power;
 static bool update_option_display(void);
 static bool opt_use_dsp = true;
 static int  opt_surface_scale = 1;
+/* AV pack: always HDTV, no longer an option - some games hang at the
+ * Xbox logo with others (VGA, NNshi; xemu#2465) */
 static int  opt_avpack = CONFIG_SYS_AVPACK_HDTV;
 /* OpenGL's shader cache, always on, as Vulkan's is (NNshi): turning it off
  * only made the next start compile everything again */
 static const bool opt_cache_shaders = true;
-/* audio.use_dsp_jit on, unlike standalone, as audio.use_dsp (NNshi);
- * audio.hrtf and audio.vp.num_workers as standalone's defaults. The DSP and
- * its JIT are taken when the content starts, HRTF as the audio runs, the
- * threads when the voice processor starts */
-static bool opt_dsp_jit = true;
+/* audio.use_dsp on (NNshi), audio.use_dsp_jit always on (no longer an
+ * option, NNshi); use_dsp switches while a game runs (gp_ep.c follows
+ * g_config each frame). audio.hrtf and
+ * audio.vp.num_workers as standalone's defaults, HRTF taken as the audio
+ * runs, the threads when the voice processor starts */
+static const bool opt_dsp_jit = true;
 static bool opt_hrtf = true;
 static int  opt_vp_workers = 0;
-static int  opt_network_backend = 0; /* 0=disabled, 1=nat */
+static int  opt_network_backend = 0; /* 0=disabled, 1=nat, 2=udp */
 
 /* ========================================================================= */
 /* Forward declarations                                                      */
@@ -365,10 +640,10 @@ static const char *blit_fs_src =
     "#version 330 core\n"
     "in vec2 vTexCoord;\n"
     "uniform sampler2D uTex;\n"
-    "uniform vec2 uCrop;\n" /* rows shown: first, and how many, of 1 */
+    "uniform vec4 uCrop;\n" /* shown: first column, how many, first row, how many, of 1 */
     "out vec4 FragColor;\n"
     "void main() {\n"
-    "    FragColor = texture(uTex, vec2(vTexCoord.x, uCrop.x + vTexCoord.y * uCrop.y));\n"
+    "    FragColor = texture(uTex, vec2(uCrop.x + vTexCoord.x * uCrop.y, uCrop.z + vTexCoord.y * uCrop.w));\n"
     "}\n";
 
 static GLuint compile_shader(GLenum type, const char *src)
@@ -451,6 +726,8 @@ static void blit_nv2a_texture(GLuint tex, unsigned width, unsigned height, uintp
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_BLEND);
+    /* a game's logic op would apply to this blit and to RetroArch's drawing */
+    glDisable(GL_COLOR_LOGIC_OP);
     glDisable(GL_CULL_FACE);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -464,9 +741,13 @@ static void blit_nv2a_texture(GLuint tex, unsigned width, unsigned height, uintp
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glUniform1i(blit_tex_loc, 0);
-    /* Crop Vertical Overscan: the same lines off the top and the bottom */
-    const float crop = qatomic_read(&xemu_libretro_overscan_crop) / 480.0f;
-    glUniform2f(blit_crop_loc, crop, 1.0f - 2.0f * crop);
+    /* Crop Overscan: the same lines off the top and the bottom,
+     * columns off the left and the right */
+    const int ox = qatomic_read(&xemu_libretro_overscan_crop_x);
+    const int oy = qatomic_read(&xemu_libretro_overscan_crop_y);
+    const float cx = (ox & 0xffff) ? (float)(ox >> 16) / (ox & 0xffff) : 0.0f;
+    const float cy = (oy & 0xffff) ? (float)(oy >> 16) / (oy & 0xffff) : 0.0f;
+    glUniform4f(blit_crop_loc, cx, 1.0f - 2.0f * cx, cy, 1.0f - 2.0f * cy);
 
     glBindVertexArray(blit_vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -518,7 +799,7 @@ static void draw_gl_crosshairs(unsigned width, unsigned height, uintptr_t fbo)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-/* Performance Overlay's text over the OpenGL frame (origin bottom left) */
+/* Profiler (F10)'s text over the OpenGL frame (origin bottom left) */
 static void gl_osd_rect(void *ctx, int x, int y, int w, int h, bool white)
 {
     const int height = *(const int *)ctx;
@@ -940,6 +1221,7 @@ static bool xemu_vk_create_device(struct retro_vulkan_context *context,
     enum {
         EXT_CUSTOM_BORDER, EXT_MEMORY_BUDGET, EXT_EDS, EXT_EDS3,
         EXT_VERTEX_INPUT, EXT_PIPELINE_LIBRARY, EXT_GPL,
+        EXT_BUFFER_MARKER, EXT_CHECKPOINTS, EXT_DEVICE_FAULT,
     };
     static const char *const own_exts[] = {
         [EXT_CUSTOM_BORDER] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
@@ -949,8 +1231,13 @@ static bool xemu_vk_create_device(struct retro_vulkan_context *context,
         [EXT_VERTEX_INPUT] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME,
         [EXT_PIPELINE_LIBRARY] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
         [EXT_GPL] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
+        /* Vulkan: Device Lost Report's (pgraph/vk/crumbs.c) */
+        [EXT_BUFFER_MARKER] = VK_AMD_BUFFER_MARKER_EXTENSION_NAME,
+        [EXT_CHECKPOINTS] = VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME,
+        [EXT_DEVICE_FAULT] = "VK_EXT_device_fault",
     };
     bool own_ext_enabled[G_N_ELEMENTS(own_exts)] = { false };
+    bool own_ext_listed[G_N_ELEMENTS(own_exts)] = { false };
     const char **exts = g_new0(const char *, num_required_exts + G_N_ELEMENTS(own_exts));
     uint32_t nexts = 0;
     for (unsigned i = 0; i < num_required_exts; i++) {
@@ -963,19 +1250,22 @@ static bool xemu_vk_create_device(struct retro_vulkan_context *context,
         }
         if (listed) {
             own_ext_enabled[i] = true;
+            own_ext_listed[i] = true;
             continue;
         }
-        if (xemu_vk_has_ext(eprops, ecount, own_exts[i])) {
-            exts[nexts++] = own_exts[i];
-            own_ext_enabled[i] = true;
-        }
+        /* available; added to the device below only when its features are
+         * used */
+        own_ext_enabled[i] = xemu_vk_has_ext(eprops, ecount, own_exts[i]);
     }
     g_free(eprops);
 
     /* A queue of its own for the renderer where the family has a second
      * one: it submits many times a frame, and the frontend holds its queue's
      * lock while it presents */
-    const bool own_queue = family_queues >= 2;
+    /* Debug > Vulkan: Internal Queue can put it on the frontend's queue
+     * (RenderDoc lost the device right after frames handed over from a
+     * queue of the renderer's own, NNshi) */
+    const bool own_queue = family_queues >= 2 && !opt_vk_frontend_queue;
     const float priorities[2] = { 1.0f, 1.0f };
     VkDeviceQueueCreateInfo queue_ci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -1007,7 +1297,8 @@ static bool xemu_vk_create_device(struct retro_vulkan_context *context,
     XEMU_VK_FEATURE(occlusionQueryPrecise, true);
     XEMU_VK_FEATURE(samplerAnisotropy, false);
     XEMU_VK_FEATURE(shaderClipDistance, true);
-    XEMU_VK_FEATURE(shaderTessellationAndGeometryPointSize, true);
+    /* optional, as in create_logical_device (Adreno's driver lacks it) */
+    XEMU_VK_FEATURE(shaderTessellationAndGeometryPointSize, false);
     XEMU_VK_FEATURE(wideLines, false);
 #undef XEMU_VK_FEATURE
     if (!renderer_features) {
@@ -1047,15 +1338,37 @@ static bool xemu_vk_create_device(struct retro_vulkan_context *context,
         .pNext = &hqr_q,
     };
     const bool query_v13 = api >= VK_API_VERSION_1_3;
+#ifdef VK_EXT_device_fault
+    VkPhysicalDeviceFaultFeaturesEXT fault_q = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
+        .pNext = query_v13 ? (void *)&v13_q : (void *)&hqr_q,
+    };
+    const bool query_fault = own_ext_enabled[EXT_DEVICE_FAULT];
+    VkPhysicalDeviceFeatures2 features2_q = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = query_fault ? (void *)&fault_q :
+                 query_v13 ? (void *)&v13_q : (void *)&hqr_q,
+    };
+#else
     VkPhysicalDeviceFeatures2 features2_q = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
         .pNext = query_v13 ? (void *)&v13_q : (void *)&hqr_q,
     };
+#endif
     if (p_vkGetPhysicalDeviceFeatures2) {
         p_vkGetPhysicalDeviceFeatures2(gpu, &features2_q);
     }
     const bool shader_demote = query_v13 && v13_q.shaderDemoteToHelperInvocation;
+    const bool cache_control = query_v13 && v13_q.pipelineCreationCacheControl;
     const bool host_query_reset = api >= VK_API_VERSION_1_2 && hqr_q.hostQueryReset;
+    /* Vulkan Fast Paths Auto: None on AMD, where they draw garbage (issue
+     * 2, Tovarichtch/xemu#47), All elsewhere; an AMD user can still pick
+     * them (NNshi) */
+    if (opt_vk_auto) {
+        const bool amd = props.vendorID == 0x1002;
+        opt_vk_gpl = opt_vk_dynamic = !amd;
+        LRLOG_INFO("[xemu] Vulkan Fast Paths Auto: %s\n", amd ? "None (AMD)" : "All");
+    }
     const bool dyn_cull_front = opt_vk_dynamic && own_ext_enabled[EXT_EDS] &&
                                 eds_q.extendedDynamicState;
     const bool dyn_blend = opt_vk_dynamic && own_ext_enabled[EXT_EDS3] &&
@@ -1064,9 +1377,42 @@ static bool xemu_vk_create_device(struct retro_vulkan_context *context,
                            eds3_q.extendedDynamicState3ColorWriteMask;
     const bool dyn_vertex_input = opt_vk_dynamic && own_ext_enabled[EXT_VERTEX_INPUT] &&
                                   vids_q.vertexInputDynamicState;
+#ifdef VK_EXT_device_fault
+    const bool device_fault = opt_vk_lost_report &&
+                              own_ext_enabled[EXT_DEVICE_FAULT] &&
+                              fault_q.deviceFault;
+#else
+    const bool device_fault = false;
+#endif
     const bool pipeline_library = opt_vk_gpl && own_ext_enabled[EXT_PIPELINE_LIBRARY] &&
                                   own_ext_enabled[EXT_GPL] &&
                                   gpl_q.graphicsPipelineLibrary;
+
+    /* Only the extensions whose features the renderer turns on go to the
+     * device RetroArch shares: the RX 9070 GRE above lost the device with
+     * every one of them enabled and the fast paths off */
+    {
+        const bool use[G_N_ELEMENTS(own_exts)] = {
+            [EXT_CUSTOM_BORDER] = own_ext_enabled[EXT_CUSTOM_BORDER],
+            [EXT_MEMORY_BUDGET] = own_ext_enabled[EXT_MEMORY_BUDGET],
+            [EXT_EDS] = dyn_cull_front,
+            [EXT_EDS3] = dyn_blend,
+            [EXT_VERTEX_INPUT] = dyn_vertex_input,
+            [EXT_PIPELINE_LIBRARY] = pipeline_library,
+            [EXT_GPL] = pipeline_library,
+            [EXT_BUFFER_MARKER] = opt_vk_lost_report &&
+                                  own_ext_enabled[EXT_BUFFER_MARKER],
+            [EXT_CHECKPOINTS] = opt_vk_lost_report &&
+                                own_ext_enabled[EXT_CHECKPOINTS],
+            [EXT_DEVICE_FAULT] = device_fault,
+        };
+        for (unsigned k = 0; k < G_N_ELEMENTS(own_exts); k++) {
+            if (use[k] && !own_ext_listed[k]) {
+                exts[nexts++] = own_exts[k];
+            }
+            own_ext_enabled[k] = use[k] || own_ext_listed[k];
+        }
+    }
 
     void *next = NULL;
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds_features = {
@@ -1105,9 +1451,10 @@ static bool xemu_vk_create_device(struct retro_vulkan_context *context,
     }
     VkPhysicalDeviceVulkan13Features v13_features = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        .shaderDemoteToHelperInvocation = VK_TRUE,
+        .shaderDemoteToHelperInvocation = shader_demote,
+        .pipelineCreationCacheControl = cache_control,
     };
-    if (shader_demote) {
+    if (shader_demote || cache_control) {
         v13_features.pNext = next;
         next = &v13_features;
     }
@@ -1127,6 +1474,16 @@ static bool xemu_vk_create_device(struct retro_vulkan_context *context,
         custom_border_features.pNext = next;
         next = &custom_border_features;
     }
+#ifdef VK_EXT_device_fault
+    VkPhysicalDeviceFaultFeaturesEXT fault_features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
+        .deviceFault = VK_TRUE,
+    };
+    if (device_fault) {
+        fault_features.pNext = next;
+        next = &fault_features;
+    }
+#endif
     VkDeviceCreateInfo device_ci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = next,
@@ -1179,6 +1536,19 @@ static bool xemu_vk_create_device(struct retro_vulkan_context *context,
     xemu_libretro_vk.pipeline_library = pipeline_library;
     xemu_libretro_vk.host_query_reset = host_query_reset;
     xemu_libretro_vk.shader_demote = shader_demote;
+    xemu_libretro_vk.cache_control = cache_control;
+    xemu_libretro_vk.lost_report = opt_vk_lost_report && system_dir[0];
+    if (xemu_libretro_vk.lost_report) {
+        snprintf(xemu_libretro_vk.lost_report_path,
+                 sizeof(xemu_libretro_vk.lost_report_path),
+                 "%s/xemu/xemu_device_lost.txt", system_dir);
+        xemu_libretro_vk.buffer_marker = own_ext_enabled[EXT_BUFFER_MARKER];
+        xemu_libretro_vk.checkpoints = own_ext_enabled[EXT_CHECKPOINTS];
+        xemu_libretro_vk.device_fault = device_fault;
+        LRLOG_INFO("[xemu] Vulkan: Device Lost Report on (buffer markers %d, checkpoints %d, device fault %d)\n",
+                   own_ext_enabled[EXT_BUFFER_MARKER],
+                   own_ext_enabled[EXT_CHECKPOINTS], device_fault);
+    }
     xemu_libretro_vk.active = true;
 
     LRLOG_INFO("[xemu] Vulkan: device shared with the frontend, queue family %u (%s), %u extensions\n",
@@ -1194,6 +1564,11 @@ static bool xemu_vk_create_device(struct retro_vulkan_context *context,
 static const VkApplicationInfo *xemu_vk_get_application_info(void)
 {
     return &xemu_vk_app_info;
+}
+
+void xemu_libretro_vk_log_error(const char *msg)
+{
+    LRLOG_ERROR("[xemu] %s\n", msg);
 }
 
 void xemu_libretro_vk_lock_queue(void)
@@ -1342,11 +1717,33 @@ static void get_option_string(const char *key, char *buf, size_t buf_sz)
  * (wants_widescreen) */
 static int opt_aspect = 0; /* 0 auto, 1 4:3, 2 16:9 */
 static bool opt_overscan_crop = true; /* Auto */
-/* Lines of every 480 Crop Vertical Overscan takes off the top and the bottom
- * of the frame handed to the frontend (pgraph/vk/libretro_shared.h) */
-int xemu_libretro_overscan_crop;
-/* Subpixel Offset Scaling, read by both renderers when they draw */
-int xemu_libretro_subpixel_offset;
+/* What Crop Overscan takes off each side of the frame handed to the
+ * frontend, (n << 16) | of (pgraph/vk/libretro_shared.h) */
+int xemu_libretro_overscan_crop_x;
+bool xemu_libretro_display_sync = false;
+int xemu_libretro_overscan_crop_y;
+/* Upscaling Threshold: render targets up to this size drawn at 1x (Vulkan,
+ * pgraph_vk_reload_surface_scale_factor) */
+unsigned int xemu_libretro_scale_threshold;
+/* Half-Pixel Offset (pgraph/glsl/geom.c, vsh.c) */
+int xemu_libretro_half_pixel;
+int xemu_libretro_async_pipelines;
+/* Textures of stages the pixel shader switched off are not bound
+ * (pgraph/pgraph.h, xemu#3193; Carve), and only the drawn vertices are
+ * repacked (pgraph/vk/draw.c; Driv3r): always on, no longer options (NNshi) */
+int xemu_libretro_skip_inactive_stages = 1;
+int xemu_libretro_remap_range = 1;
+/* Fog Carryover (pgraph/vertex.c): on, or Auto (the default) for the titles
+ * on libretro-fog-carry-titles.h only (update_fog_carry) */
+int xemu_libretro_fog_carry;
+static bool opt_fog_carry_on;
+/* Native 2D Sampling (pgraph/glsl/psh.c) */
+int xemu_libretro_native_2d;
+/* Texture Filtering: Nearest Neighbor (Vulkan, texture.c) */
+int xemu_libretro_texture_nearest;
+/* set from the frontend thread, applied by the emulation loop, which holds
+ * the BQL that nv2a_set_surface_scale_factor lets go of */
+static bool scale_threshold_changed;
 
 /* The running title's ID and the dashboard's video settings, as the guest
  * has them now: read on the emulation thread, which holds the BQL the
@@ -1368,19 +1765,19 @@ static bool patched_widescreen;
 #define EEPROM_USER_SECTION_LEN 0x5C
 
 /* System Aspect Ratio: what the dashboard's video settings say to the game,
- * set in the emulated EEPROM at each start - 0 as the EEPROM has it, 1 4:3,
- * 2 16:9, 3 letterbox - so that it no longer takes the dashboard to change
+ * set in the emulated EEPROM at each start - 1 4:3, 2 16:9, 3 letterbox - so
+ * that it no longer takes the dashboard to change (NNshi). There is no
+ * "as the EEPROM has it": every EEPROM setting a game reads is a core option
  * (NNshi). In memory only: the EEPROM file keeps the dashboard's. */
 static int opt_video_aspect = 2;
 
 /* System Language: the language the console's settings give games, set in
  * the emulated EEPROM at each start like the aspect ratio above, so that an
  * EEPROM made elsewhere (in French, say) no longer needs the dashboard to
- * change it (Good Dragon). 0 the EEPROM's own, as standalone has it; -1
- * (the default, NNshi) RetroArch's language where the Xbox has it, else English;
- * else the Xbox's language number (1 English, 2 Japanese, 3 German,
- * 4 French, 5 Spanish, 6 Italian, 7 Korean, 8 Chinese, 9 Portuguese).
- * In memory only, as above. */
+ * change it (Good Dragon). -1 (the default, NNshi) RetroArch's language where
+ * the Xbox has it, else English; else the Xbox's language number (1 English,
+ * 2 Japanese, 3 German, 4 French, 5 Spanish, 6 Italian, 7 Korean, 8 Chinese,
+ * 9 Portuguese). In memory only, as above. */
 #define EEPROM_LANGUAGE 0x90
 static int opt_language = -1;
 
@@ -1425,28 +1822,21 @@ static uint32_t xbox_language_of_frontend(void)
 /* System Aspect Ratio and System Language into the EEPROM's user section */
 static void apply_eeprom_settings(void)
 {
-    if (opt_video_aspect == 0 && opt_language == 0) {
-        return;
-    }
     uint8_t user[EEPROM_USER_SECTION_LEN];
     if (!smbus_storage_peek(EEPROM_USER_SECTION, user, sizeof(user))) {
         return;
     }
     uint32_t *flags = (uint32_t *)(user + EEPROM_VIDEO_FLAGS - EEPROM_USER_SECTION);
     uint32_t value = le32_to_cpu(*flags);
-    if (opt_video_aspect != 0) {
-        value &= ~(EEPROM_VIDEO_WIDESCREEN | EEPROM_VIDEO_LETTERBOX);
-        if (opt_video_aspect == 2) {
-            value |= EEPROM_VIDEO_WIDESCREEN;
-        } else if (opt_video_aspect == 3) {
-            value |= EEPROM_VIDEO_LETTERBOX;
-        }
-        *flags = cpu_to_le32(value);
+    value &= ~(EEPROM_VIDEO_WIDESCREEN | EEPROM_VIDEO_LETTERBOX);
+    if (opt_video_aspect == 2) {
+        value |= EEPROM_VIDEO_WIDESCREEN;
+    } else if (opt_video_aspect == 3) {
+        value |= EEPROM_VIDEO_LETTERBOX;
     }
+    *flags = cpu_to_le32(value);
     uint32_t *lang = (uint32_t *)(user + EEPROM_LANGUAGE - EEPROM_USER_SECTION);
-    if (opt_language != 0) {
-        *lang = cpu_to_le32(opt_language < 0 ? xbox_language_of_frontend() : (uint32_t)opt_language);
-    }
+    *lang = cpu_to_le32(opt_language < 0 ? xbox_language_of_frontend() : (uint32_t)opt_language);
     uint32_t sum = cpu_to_le32(eeprom_checksum(user, sizeof(user)));
     smbus_storage_poke(EEPROM_USER_SECTION, user, sizeof(user));
     smbus_storage_poke(EEPROM_USER_CHECKSUM, &sum, sizeof(sum));
@@ -1473,68 +1863,50 @@ static int compare_title_id(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-static bool title_has_overscan(uint32_t title_id)
+static const LibretroOverscanTitle *title_overscan(uint32_t title_id)
 {
     return bsearch(&title_id, libretro_overscan_titles,
                    ARRAY_SIZE(libretro_overscan_titles),
-                   sizeof(libretro_overscan_titles[0]),
-                   compare_title_id) != NULL;
+                   sizeof(libretro_overscan_titles[0]), compare_title_id);
 }
 
-/* Crop Vertical Overscan: a 448-line picture in 480 lines loses its bars;
- * Auto for the titles on the list (NNshi) */
+/* Fog Carryover: On for every title, or Auto, on for the titles that need
+ * it (libretro-fog-carry-titles.h) and off for the rest, as it costs speed
+ * in games with many draws (NNshi) */
+static void update_fog_carry(void)
+{
+    uint32_t id = qatomic_read(&guest_title_id);
+    int on = opt_fog_carry_on ||
+             bsearch(&id, libretro_fog_carry_titles,
+                     ARRAY_SIZE(libretro_fog_carry_titles),
+                     sizeof(libretro_fog_carry_titles[0]),
+                     compare_title_id) != NULL;
+
+    if (qatomic_read(&xemu_libretro_fog_carry) != on) {
+        qatomic_set(&xemu_libretro_fog_carry, on);
+        LRLOG_INFO("[xemu] Fog Carryover: %s (title %08X)\n",
+                   on ? "on" : "off", id);
+    }
+}
+
+/* Crop Overscan: a smaller picture in the frame (448 lines in 480,
+ * some also narrower) loses its bars; Auto for the titles on the list, each
+ * with its own rule (NNshi) */
 static void update_overscan_crop(void)
 {
-    const bool crop = opt_overscan_crop &&
-        title_has_overscan(qatomic_read(&guest_title_id));
-    const int lines = crop ? 16 : 0;
+    const LibretroOverscanTitle *t = opt_overscan_crop ?
+        title_overscan(qatomic_read(&guest_title_id)) : NULL;
+    const int x = t && t->x ? (t->x << 16) | t->width : 0;
+    const int y = t && t->y ? (t->y << 16) | t->height : 0;
 
-    if (qatomic_read(&xemu_libretro_overscan_crop) != lines) {
-        qatomic_set(&xemu_libretro_overscan_crop, lines);
-        LRLOG_INFO("[xemu] Crop Vertical Overscan: %d of 480 lines at the "
-                   "top and the bottom\n", lines);
-    }
-}
-
-/*
- * Games that draw at native resolution whatever Internal Resolution Scale
- * says until the scale is set again while they run, as in standalone xemu
- * (there changing the scale away and back after the start fixes it,
- * NNshi). For these the core sets the same scale again once, a while after
- * the game's XBE is up: the surfaces are written back and made again at
- * the scale. Sorted, for bsearch.
- */
-static const uint32_t rescale_after_start_titles[] = {
-    0x4E4D0008, /* R: Racing Evolution */
-};
-/* HEURISTIC: after the logos have begun, before the menus */
-#define RESCALE_AFTER_START_US (2 * G_USEC_PER_SEC)
-
-/* The emulation thread, under the BQL, from its loop */
-static void rescale_after_start(void)
-{
-    extern bool runstate_is_running(void);
-    static uint32_t seen_title;
-    static int64_t due_us;
-    const uint32_t title = qatomic_read(&guest_title_id);
-
-    if (title != seen_title) {
-        seen_title = title;
-        due_us = 0;
-        if (opt_surface_scale > 1 &&
-            bsearch(&title, rescale_after_start_titles,
-                    ARRAY_SIZE(rescale_after_start_titles),
-                    sizeof(rescale_after_start_titles[0]),
-                    compare_title_id)) {
-            due_us = g_get_monotonic_time() + RESCALE_AFTER_START_US;
-        }
-    }
-    if (due_us && g_get_monotonic_time() >= due_us &&
-        runstate_is_running()) {
-        due_us = 0;
-        LRLOG_INFO("[xemu] title %08X: Internal Resolution Scale %dx set "
-                   "again after its start\n", title, opt_surface_scale);
-        nv2a_set_surface_scale_factor(opt_surface_scale);
+    if (qatomic_read(&xemu_libretro_overscan_crop_x) != x ||
+        qatomic_read(&xemu_libretro_overscan_crop_y) != y) {
+        qatomic_set(&xemu_libretro_overscan_crop_x, x);
+        qatomic_set(&xemu_libretro_overscan_crop_y, y);
+        LRLOG_INFO("[xemu] Crop Overscan: %d of %d columns at the "
+                   "left and the right, %d of %d lines at the top and the "
+                   "bottom\n", t ? t->x : 0, t ? t->width : 0,
+                   t ? t->y : 0, t ? t->height : 0);
     }
 }
 
@@ -1666,11 +2038,24 @@ static void update_variables(void)
                           environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
                           var.value && !strcmp(var.value, "off"));
 
-    var.key = "xemu_subpixel_offset";
+    var.key = "xemu_scale_threshold";
     var.value = NULL;
-    qatomic_set(&xemu_libretro_subpixel_offset,
-                environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
-                var.value && !strcmp(var.value, "on"));
+    {
+        unsigned int thr = 0;
+        if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+            var.value) {
+            thr = (unsigned int)atoi(var.value);
+        }
+        if (thr != qatomic_read(&xemu_libretro_scale_threshold)) {
+            qatomic_set(&xemu_libretro_scale_threshold, thr);
+            /* running: rebuild the render targets with the new sizes, as a
+             * change of the internal resolution does (emulation loop) */
+            if (game_loaded && use_vulkan) {
+                qatomic_set(&scale_threshold_changed, true);
+            }
+        }
+    }
+
 
     var.key = "xemu_hdd_trim";
     var.value = NULL;
@@ -1691,22 +2076,47 @@ static void update_variables(void)
         }
     }
 
+    /* What the profile adds to the vCPU's samples; all off by default */
+    {
+        static const char *const keys[] = {
+            "xemu_prof_pfifo", "xemu_prof_counters", "xemu_prof_s2t",
+            "xemu_prof_surf", "xemu_prof_pacing", "xemu_prof_vcpu",
+            "xemu_prof_hdd",
+        };
+        bool on[7];
+        for (int i = 0; i < 7; i++) {
+            var.key = keys[i];
+            var.value = NULL;
+            on[i] = environ_cb &&
+                    environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+                    var.value && !strcmp(var.value, "enabled");
+        }
+        qatomic_set(&xemu_lr_prof_pfifo_on, on[0]);
+        opt_prof_counters = on[1];
+        qatomic_set(&nv2a_prof_s2t_on, on[2]);
+        qatomic_set(&nv2a_prof_surf_on, on[3]);
+        opt_prof_pacing = on[4];
+        opt_prof_vcpu = on[5];
+        opt_prof_hdd = on[6];
+    }
+
     var.key = "xemu_video_aspect";
     var.value = NULL;
     if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        opt_video_aspect = !strcmp(var.value, "4:3") ? 1 : !strcmp(var.value, "16:9") ? 2 :
-                           !strcmp(var.value, "letterbox") ? 3 : 0;
+        opt_video_aspect = !strcmp(var.value, "4:3") ? 1 :
+                           !strcmp(var.value, "letterbox") ? 3 : 2;
     }
 
     var.key = "xemu_language";
     var.value = NULL;
     if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        static const char *const languages[] = { "dashboard", "english", "japanese", "german", "french",
+        /* the Xbox's language numbers, from 1 */
+        static const char *const languages[] = { "english", "japanese", "german", "french",
                                                  "spanish", "italian", "korean", "chinese", "portuguese" };
         opt_language = -1; /* auto, or a value the core does not know */
         for (int i = 0; i < (int)(sizeof(languages) / sizeof(languages[0])); i++) {
             if (!strcmp(var.value, languages[i])) {
-                opt_language = i;
+                opt_language = i + 1;
             }
         }
     }
@@ -1726,8 +2136,9 @@ static void update_variables(void)
     var.key = "xemu_network_backend";
     var.value = NULL;
     if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        if (!strcmp(var.value, "nat")) opt_network_backend = 1;
-        else                           opt_network_backend = 0;
+        if (!strcmp(var.value, "nat"))      opt_network_backend = 1;
+        else if (!strcmp(var.value, "udp")) opt_network_backend = 2;
+        else                                opt_network_backend = 0;
     }
 
     var.key = "xemu_hard_fpu";
@@ -1748,23 +2159,14 @@ static void update_variables(void)
         if (opt_surface_scale > 10) opt_surface_scale = 10;
     }
 
-    /* APU DSP Emulation and DSP JIT (Restart): taken when the content starts
-     * only. Switched while a game ran, they garbled its sound (NNshi). */
+    /* APU DSP Emulation: the APU's frame loop (gp_ep.c) picks a change up
+     * on its next frame, so it applies while a game runs */
     var.key = "xemu_use_dsp";
     var.value = NULL;
-    if (!emu_initialized && environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+    if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
         opt_use_dsp = !strcmp(var.value, "enabled");
     }
-
-    var.key = "xemu_avpack";
-    var.value = NULL;
-    if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        if (!strcmp(var.value, "hdtv"))           opt_avpack = CONFIG_SYS_AVPACK_HDTV;
-        else if (!strcmp(var.value, "composite")) opt_avpack = CONFIG_SYS_AVPACK_COMPOSITE;
-        else if (!strcmp(var.value, "svideo"))    opt_avpack = CONFIG_SYS_AVPACK_SVIDEO;
-        else if (!strcmp(var.value, "scart"))     opt_avpack = CONFIG_SYS_AVPACK_SCART;
-        else if (!strcmp(var.value, "vga"))       opt_avpack = CONFIG_SYS_AVPACK_VGA;
-    }
+    g_config.audio.use_dsp = opt_use_dsp;
 
     /* Anisotropic Filtering: read as textures are bound, so on the fly */
     var.key = "xemu_anisotropic_filtering";
@@ -1774,11 +2176,28 @@ static void update_variables(void)
         qatomic_set(&xemu_min_anisotropy, aniso == 2 || aniso == 4 || aniso == 8 || aniso == 16 ? aniso : 1);
     }
 
+    /* Debug > Fog Carryover: On, or Auto for the listed titles; applied by
+     * update_fog_carry, read at each draw */
+    var.key = "xemu_fog_carry";
+    var.value = NULL;
+    opt_fog_carry_on =
+        environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+        var.value && !strcmp(var.value, "enabled");
+
     var.key = "xemu_cpu_boost";
     var.value = NULL;
     if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
         opt_cpu_boost = !strcmp(var.value, "enabled");
     }
+
+#if XD_AVAILABLE
+    /* CPU Core (Restart): read before the machine is made, as its RAM is
+     * allocated for the core chosen */
+    var.key = "xemu_cpu_core";
+    var.value = NULL;
+    xd_request(!(environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+                 var.value && !strcmp(var.value, "recompiler")));
+#endif
 
     var.key = "xemu_chihiro_freeplay";
     var.value = NULL;
@@ -1789,9 +2208,54 @@ static void update_variables(void)
     var.key = "xemu_vk_fast_paths";
     var.value = NULL;
     if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        opt_vk_auto = !strcmp(var.value, "auto");
         opt_vk_gpl = !strcmp(var.value, "all") || !strcmp(var.value, "no_dyn");
         opt_vk_dynamic = !strcmp(var.value, "all") || !strcmp(var.value, "no_gpl");
     }
+
+    /* both opt-in: on only when the option says so */
+    var.key = "xemu_half_pixel_offset";
+    var.value = NULL;
+    qatomic_set(&xemu_libretro_half_pixel,
+                environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+                var.value && !strcmp(var.value, "enabled"));
+
+    /* on unless turned off (NNshi) */
+    var.key = "xemu_async_pipelines";
+    var.value = NULL;
+    qatomic_set(&xemu_libretro_async_pipelines,
+                !(environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+                  var.value && !strcmp(var.value, "disabled")));
+
+    var.key = "xemu_native_2d_sampling";
+    var.value = NULL;
+    qatomic_set(&xemu_libretro_native_2d,
+                environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+                var.value && !strcmp(var.value, "enabled"));
+
+    var.key = "xemu_texture_upscaling";
+    var.value = NULL;
+    qatomic_set(&xemu_libretro_texture_nearest,
+                environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+                var.value && !strcmp(var.value, "nearest"));
+
+    var.key = "xemu_vk_lost_report";
+    var.value = NULL;
+    opt_vk_lost_report = environ_cb &&
+                         environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+                         var.value && !strcmp(var.value, "enabled");
+
+    var.key = "xemu_display_sync";
+    var.value = NULL;
+    qatomic_set(&xemu_libretro_display_sync,
+                environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+                var.value && !strcmp(var.value, "enabled"));
+
+    var.key = "xemu_vk_internal_queue";
+    var.value = NULL;
+    opt_vk_frontend_queue = environ_cb &&
+                            environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+                            var.value && !strcmp(var.value, "enabled");
 
     var.key = "xemu_chihiro_gun_aim";
     var.value = NULL;
@@ -1841,17 +2305,7 @@ static void update_variables(void)
     g_config.chihiro.settings.force_feedback = opt_chihiro_ffb > 0;
     g_config.chihiro.settings.ffb_strength = opt_chihiro_ffb;
 
-    var.key = "xemu_smooth_first_play";
-    var.value = NULL;
-    if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        opt_smooth_first_play = !strcmp(var.value, "enabled");
-    }
-
-    var.key = "xemu_dsp_jit";
-    var.value = NULL;
-    if (!emu_initialized && environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        opt_dsp_jit = !strcmp(var.value, "enabled");
-    }
+    g_config.audio.use_dsp_jit = opt_dsp_jit;
 
     var.key = "xemu_hrtf";
     var.value = NULL;
@@ -1893,10 +2347,12 @@ static void update_variables(void)
         opt_audio_thread = !strcmp(var.value, "enabled");
     }
 
+    const char *net_str = "disabled";
+    if (opt_network_backend == 1) net_str = "nat";
+    else if (opt_network_backend == 2) net_str = "udp";
     LRLOG_INFO("[xemu] Options: memory=%dMB, scale=%d, avpack=%d, cache=%d, network=%s\n",
                opt_memory_mb, opt_surface_scale,
-               opt_avpack, opt_cache_shaders,
-               opt_network_backend == 1 ? "nat" : "disabled");
+               opt_avpack, opt_cache_shaders, net_str);
 
     /* Apply runtime-safe options */
     if (emu_initialized) {
@@ -1926,15 +2382,16 @@ static void populate_config(const char *dvd_path)
         xemu_settings_set_string(&g_config.sys.files.eeprom_path, opt_eeprom_path);
     }
 
-    /* Chihiro files live in system/xemu/Chihiro/. The media board flash and
+    /* Chihiro ROMs live in system/xemu/chihiro/bios/, the Chihiro's own data
+     * (cards, saves, snapshots, EEPROM) in system/xemu/chihiro/. The media board flash and
      * the EEPROMs are found next to the BIOS by their MAME names; only the
      * optional network firmware needs its own path. */
     if (system_dir[0]) {
         char path[4096];
-        snprintf(path, sizeof(path), "%s/xemu/Chihiro/chihiro_xbox_bios.bin",
+        snprintf(path, sizeof(path), "%s/xemu/chihiro/bios/chihiro_xbox_bios.bin",
                  system_dir);
         xemu_settings_set_string(&g_config.chihiro.roms.bios_path, path);
-        snprintf(path, sizeof(path), "%s/xemu/Chihiro/ver1305.bin", system_dir);
+        snprintf(path, sizeof(path), "%s/xemu/chihiro/bios/ver1305.bin", system_dir);
         if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
             xemu_settings_set_string(&g_config.chihiro.roms.net_firmware_path,
                                      path);
@@ -2005,7 +2462,7 @@ static void populate_config(const char *dvd_path)
     g_config.general.skip_boot_anim = opt_skip_boot_anim;
     g_config.perf.hard_fpu = opt_hard_fpu;
     g_config.perf.native_sse = opt_cpu_boost;
-    g_config.perf.shader_seeding = opt_smooth_first_play;
+    g_config.perf.shader_seeding = true;
     /* GPU boost is the renderer the core is made for: the stock one the fork
      * keeps for it being off (hw/xbox/nv2a-stock) has none of the core's
      * frontend handover. Real hardware speed paces the machine itself, which
@@ -2020,9 +2477,76 @@ static void populate_config(const char *dvd_path)
     g_config.sys.avpack = opt_avpack;
 
     /* Set network configuration */
-    g_config.net.enable = (opt_network_backend == 1);
+    g_config.net.enable = (opt_network_backend > 0);
     if (opt_network_backend == 1) {
         g_config.net.backend = CONFIG_NET_BACKEND_NAT;
+    } else if (opt_network_backend == 2) {
+        char bind_addr[256] = "0.0.0.0:9368";
+        char remote_addr[256] = "1.2.3.4:9368";
+        if (system_dir[0]) {
+            char cfg_path[4096];
+            snprintf(cfg_path, sizeof(cfg_path), "%s/xemu/net.cfg", system_dir);
+            FILE *fp = fopen(cfg_path, "r");
+            if (fp) {
+                char line[512];
+                while (fgets(line, sizeof(line), fp)) {
+                    char *p = line;
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (*p == '#' || *p == ';' || *p == '\n' || *p == '\r' || *p == '\0') continue;
+                    char *eq = strchr(p, '=');
+                    if (!eq) continue;
+                    *eq = '\0';
+                    char *val = eq + 1;
+                    while (*val == ' ' || *val == '\t') val++;
+                    char *end = val + strlen(val);
+                    while (end > val && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) {
+                        *--end = '\0';
+                    }
+                    char *kend = eq;
+                    while (kend > p && (kend[-1] == ' ' || kend[-1] == '\t')) {
+                        *--kend = '\0';
+                    }
+                    if (!strcmp(p, "bind_addr") && *val) {
+                        snprintf(bind_addr, sizeof(bind_addr), "%s", val);
+                    } else if (!strcmp(p, "remote_addr") && *val) {
+                        snprintf(remote_addr, sizeof(remote_addr), "%s", val);
+                    }
+                }
+                fclose(fp);
+            } else {
+                char dir_path[4096];
+                snprintf(dir_path, sizeof(dir_path), "%s/xemu", system_dir);
+                g_mkdir_with_parents(dir_path, 0755);
+                fp = fopen(cfg_path, "w");
+                if (fp) {
+                    fprintf(fp, "# xemu libretro UDP Tunnel configuration\n"
+                                "bind_addr=0.0.0.0:9368\n"
+                                "remote_addr=1.2.3.4:9368\n");
+                    fclose(fp);
+                }
+            }
+        }
+        g_config.net.backend = CONFIG_NET_BACKEND_UDP;
+        xemu_settings_set_string(&g_config.net.udp.bind_addr, bind_addr);
+        xemu_settings_set_string(&g_config.net.udp.remote_addr, remote_addr);
+        LRLOG_INFO("[xemu] UDP Tunnel: bind=%s remote=%s\n",
+                   g_config.net.udp.bind_addr, g_config.net.udp.remote_addr);
+    }
+    /* The NAT's host forwards (xemu-net.c), standalone's net.nat.forward_ports:
+     * only the FTP one, always with NAT, without an option (NNshi) */
+    {
+        static __typeof__(*g_config.net.nat.forward_ports) ftp_forward;
+        if (opt_network_backend == 1) {
+            ftp_forward.host = 2121;
+            ftp_forward.guest = 21;
+            ftp_forward.protocol = CONFIG_NET_NAT_FORWARD_PORTS_PROTOCOL_TCP;
+            g_config.net.nat.forward_ports = &ftp_forward;
+            g_config.net.nat.forward_ports_count = 1;
+            LRLOG_INFO("[xemu] NAT forward: host port 2121 to the Xbox's 21 (FTP)\n");
+        } else {
+            g_config.net.nat.forward_ports = NULL;
+            g_config.net.nat.forward_ports_count = 0;
+        }
     }
 
     LRLOG_INFO("[xemu] Config populated: bootrom=%s, bios=%s, hdd=%s, dvd=%s\n",
@@ -2035,6 +2559,8 @@ static void populate_config(const char *dvd_path)
 /* Thread function for running QEMU main loop */
 extern GMainContext *qemu_main_context;
 
+static bool machine_built = false;
+
 static void *emu_thread_func(void *opaque)
 {
     /* Build QEMU argv */
@@ -2046,13 +2572,13 @@ static void *emu_thread_func(void *opaque)
     };
     int argc = 5;
 
-    /* QEMU's machine is built once in a process and never taken down (see
-     * retro_init). The first content builds it; each one after that gets
-     * the machine the last one left stopped: its disc is put in the drive
+    /* QEMU's machine is built once in the core's life and taken down with it
+     * (lr_teardown). RetroArch unloads the core between two games; for a
+     * frontend that does not, the first content builds the machine and each
+     * one after that gets the one the last one left stopped: its disc is put in the drive
      * and the console is reset and started again, as a power cycle with
      * another disc. This thread takes over as QEMU's main thread by holding
      * the BQL, which the last one released when it ended. */
-    static bool machine_built = false;
     static char machine_image[4096]; /* the content the machine holds */
     if (!machine_built) {
         qemu_init(argc, (char **)argv);
@@ -2062,9 +2588,13 @@ static void *emu_thread_func(void *opaque)
         libretro_input_create_xid_devices();
         apply_eeprom_settings();
         machine_built = true;
-        /* default.xbe patched: the drive gets the overlay before the
-         * dashboard reads the disc (the vCPUs need the BQL this holds) */
-        if (!xemu_chihiro_mode() && xemu_libretro_has_xbe_patches(opt_dvd_path)) {
+        /* default.xbe patched, or a CHD: the drive gets the overlay, or the
+         * disc out of the CHD with its game partition's offset, before the
+         * dashboard reads the disc (the vCPUs need the BQL this holds). The
+         * machine was built with an empty drive for a CHD (system/vl.c). */
+        if (!xemu_chihiro_mode() &&
+            (xemu_libretro_has_xbe_patches(opt_dvd_path) ||
+             chd_disc_path_is_chd(opt_dvd_path))) {
             extern void xemu_libretro_change_disc(const char *path, Error **errp);
             Error *err = NULL;
             xemu_libretro_change_disc(opt_dvd_path, &err);
@@ -2104,6 +2634,28 @@ static void *emu_thread_func(void *opaque)
             if (err) {
                 LRLOG_ERROR("[xemu] Disc not loaded: %s\n", error_get_pretty(err));
                 error_free(err);
+            }
+            /* The disk was opened with the first content's cache image: this
+             * content's goes in its place (none for the dashboard), or the
+             * next game wrote into the first one's (NNshi) */
+            DriveInfo *hdd = drive_get(IF_IDE, 0, 0);
+            BlockBackend *hdd_blk = hdd ? blk_by_legacy_dinfo(hdd) : NULL;
+            if (hdd_blk && blk_bs(hdd_blk) &&
+                !g_strcmp0(bdrv_get_format_name(blk_bs(hdd_blk)), "xbox-split")) {
+                extern int xbox_split_set_game(BlockDriverState *bs, const char *path,
+                                               Error **errp);
+                if (xbox_split_set_game(blk_bs(hdd_blk),
+                        xemu_libretro_hdd_cache_path[0] ? xemu_libretro_hdd_cache_path : NULL,
+                        &err) < 0) {
+                    LRLOG_ERROR("[xemu] Game cache not attached: %s\n",
+                                err ? error_get_pretty(err) : "?");
+                    error_free(err);
+                    err = NULL;
+                } else {
+                    LRLOG_INFO("[xemu] Game cache now: %s\n",
+                               xemu_libretro_hdd_cache_path[0] ? xemu_libretro_hdd_cache_path
+                                                               : "the common disk's own");
+                }
             }
         }
         qemu_libretro_clear_shutdown_request();
@@ -2162,7 +2714,12 @@ static void *emu_thread_func(void *opaque)
         }
 
         main_loop_wait(false);
-        rescale_after_start();
+        if (qatomic_xchg(&scale_threshold_changed, false)) {
+            LRLOG_INFO("[xemu] Upscaling Threshold %u: rebuilding render "
+                       "targets\n",
+                       qatomic_read(&xemu_libretro_scale_threshold));
+            nv2a_set_surface_scale_factor(opt_surface_scale);
+        }
 
         /* Check for snapshot requests from RetroArch thread */
         if (snapshot_request != SNAPSHOT_NONE) {
@@ -2177,6 +2734,9 @@ static void *emu_thread_func(void *opaque)
                 ok = lr_state_save(snapshot_buf, snapshot_len, &snap_err);
             } else if (req == SNAPSHOT_LOAD) {
                 ok = lr_state_load(snapshot_buf, snapshot_len, &snap_err);
+            } else if (req == SNAPSHOT_LOAD_REFUSED) {
+                lr_state_load_refused();
+                ok = true;
             }
             if (!ok && snap_err) {
                 LRLOG_ERROR("[xemu] savestate %s failed: %s\n",
@@ -2205,6 +2765,8 @@ static void *emu_thread_func(void *opaque)
         if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
             opt_hdd_trim = !strcmp(var.value, "enabled");
     }
+    /* With a game the trim first takes its cache image off the disk (see
+     * hdd_trim), so it is the common image's own X, Y and Z that are emptied */
     if (opt_hdd_trim && !xemu_chihiro_mode()) {
         hdd_trim();
     }
@@ -2265,12 +2827,19 @@ static bool write_bundled_hdd(const char *path)
  * qcow2 overlay over it (system/xemu/patched_disc.qcow2) holding the
  * patched clusters of default.xbe, the rest read from the image. A patch
  * that writes past the XBE's end is skipped, as the file cannot grow, and
- * one for another file ("Apply to intro_17.lvl") is not listed. A .jmp
+ * one for another file ("Apply to intro_17.lvl") is not listed. A .jmp whose
+ * notes name other XBEs of the game as well (Top Spin's 16:9 one: default.xbe,
+ * TopSpin(Game).xbe and seven more) gets its bytes to find and replace done
+ * in each of those that is in the image's root, in the same overlay
+ * (jmp_other_xbes); its offset lines stay default.xbe's. A .jmp
  * applies every line in it (xbe_apply_jmp): its groups that exclude each
  * other (one language or another) are deleted from the file to choose.
  * Bundled with them: the 16:9 database of XboxGraphicalPatches' OgXHD tool
  * (wdb.dat), one "<game> (16-9 Widescreen, OgXHD).wdb" per title ID, listed
- * for that title ID in any region and applied as OgXHD does (xbe_apply_wdb). */
+ * for that title ID or the game's name in any region, beside any other 16:9
+ * patch of the game, and applied as OgXHD does (xbe_apply_wdb). And Jay's
+ * .jmp patches (ui/libretro-jay-patches), listed as those in
+ * system/xemu/patches are. */
 
 #define XISO_SECTOR 2048
 #define XBE_PATCH_CLUSTER 65536
@@ -2280,6 +2849,8 @@ typedef bool (*xiso_read_fn)(void *ctx, int64_t off, size_t len, void *buf);
 
 #include "libretro-bundled-patches.h"
 #include "libretro-hakux-mods.h"
+#include "libretro-title-patches.h"
+#include "libretro-jay-patches.h"
 
 /* the patches of the content loaded, and the ones switched on: a file in
  * system/xemu/patches by its path, a bundled one as "bundled:<name>" */
@@ -2313,6 +2884,20 @@ static bool bundled_data(const char *name, const unsigned char **data, unsigned 
         if (!strcmp(libretro_hakux_mods[i].name, name)) {
             *data = libretro_hakux_mods[i].data;
             *size = libretro_hakux_mods[i].size;
+            return true;
+        }
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(libretro_title_patches); i++) {
+        if (!strcmp(libretro_title_patches[i].name, name)) {
+            *data = libretro_title_patches[i].data;
+            *size = libretro_title_patches[i].size;
+            return true;
+        }
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(libretro_jay_patches); i++) {
+        if (!strcmp(libretro_jay_patches[i].name, name)) {
+            *data = libretro_jay_patches[i].data;
+            *size = libretro_jay_patches[i].size;
             return true;
         }
     }
@@ -2355,10 +2940,12 @@ static char *patch_name_norm(const char *name)
     return g_string_free(out, false);
 }
 
-/* default.xbe in an XISO's root directory, whose entries form a binary
- * tree of 4-byte offsets: its sector and size */
-static bool xiso_find_xbe(xiso_read_fn rd, void *ctx, uint32_t *sector, uint32_t *size)
+/* A file in an XISO's root directory, whose entries form a binary tree of
+ * 4-byte offsets: its sector and size */
+static bool xiso_find_file(xiso_read_fn rd, void *ctx, const char *name,
+                           uint32_t *sector, uint32_t *size)
 {
+    const size_t name_len = strlen(name);
     uint8_t hdr[28];
     if (!rd(ctx, 32 * XISO_SECTOR, sizeof(hdr), hdr) ||
         memcmp(hdr, "MICROSOFT*XBOX*MEDIA", 20)) {
@@ -2386,8 +2973,8 @@ static bool xiso_find_xbe(xiso_read_fn rd, void *ctx, uint32_t *sector, uint32_t
             continue;
         }
         const uint8_t len = e[13];
-        if (off + 14 + len <= root_size && len == 11 &&
-            !g_ascii_strncasecmp((const char *)e + 14, "default.xbe", 11)) {
+        if (off + 14 + len <= root_size && len == name_len &&
+            !g_ascii_strncasecmp((const char *)e + 14, name, name_len)) {
             *sector = ldl_le_p(e + 4);
             *size = ldl_le_p(e + 8);
             return true;
@@ -2402,14 +2989,29 @@ static bool xiso_find_xbe(xiso_read_fn rd, void *ctx, uint32_t *sector, uint32_t
     return false;
 }
 
+static bool xiso_find_xbe(xiso_read_fn rd, void *ctx, uint32_t *sector, uint32_t *size)
+{
+    return xiso_find_file(rd, ctx, "default.xbe", sector, size);
+}
+
 struct xiso_file {
     FILE *f;
+    ChdDiscFile *chd; /* a CHD's disc, in place of f */
     int64_t base;
+    struct retro_vfs_file_handle *vfs; /* a saf:// or other URI, through the frontend's VFS */
 };
 
 static bool xiso_file_read(void *ctx, int64_t off, size_t len, void *buf)
 {
     struct xiso_file *x = ctx;
+    if (x->chd) {
+        return chd_disc_file_read(x->chd, (uint64_t)(x->base + off), buf, len);
+    }
+    if (x->vfs) {
+        /* RetroArch's seek returns 0 rather than the position */
+        return xemu_libretro_vfs->seek(x->vfs, x->base + off, RETRO_VFS_SEEK_POSITION_START) >= 0 &&
+               xemu_libretro_vfs->read(x->vfs, buf, len) == (int64_t)len;
+    }
     return fseeko(x->f, (off_t)(x->base + off), SEEK_SET) == 0 &&
            fread(buf, 1, len, x->f) == len;
 }
@@ -2428,13 +3030,18 @@ static bool xiso_title(const char *image, uint32_t *title_id, char **title_name,
                        uint32_t *regions, uint32_t *version)
 {
     static const int64_t offsets[] = { 0, 0x18300000, 0xFD90000, 0x2080000 };
-    FILE *f = fopen(image, "rb");
-    if (!f) {
+    ChdDiscFile *chd = chd_disc_path_is_chd(image) ? chd_disc_file_open(image)
+                                                   : NULL;
+    struct retro_vfs_file_handle *vfs = !chd && strstr(image, "://") && xemu_libretro_vfs
+        ? xemu_libretro_vfs->open(image, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE)
+        : NULL;
+    FILE *f = chd || vfs || strstr(image, "://") ? NULL : fopen(image, "rb");
+    if (!f && !chd && !vfs) {
         return false;
     }
     bool ok = false;
     for (size_t i = 0; i < ARRAY_SIZE(offsets) && !ok; i++) {
-        struct xiso_file x = { f, offsets[i] };
+        struct xiso_file x = { f, chd, offsets[i], vfs };
         uint32_t sector, size;
         uint8_t hdr[0x120], cert[0xB0];
         if (!xiso_find_xbe(xiso_file_read, &x, &sector, &size) ||
@@ -2458,20 +3065,93 @@ static bool xiso_title(const char *image, uint32_t *title_id, char **title_name,
         *title_name = g_utf16_to_utf8(name, -1, NULL, NULL, NULL);
         ok = *title_name != NULL;
     }
-    fclose(f);
+    if (chd) {
+        chd_disc_file_close(chd);
+    } else if (vfs) {
+        xemu_libretro_vfs->close(vfs);
+    } else {
+        fclose(f);
+    }
     return ok;
+}
+
+/* Memory lines of patches: "0xADDRESS: old -> new", the address virtual, in
+ * a .mem or among a .jmp's lines. The game's memory holding old there gets
+ * new, checked twice a second while the game runs, as the game may set it
+ * again (NNshi: Midnight Club 3's tick, which a patch of default.xbe did not
+ * hold, the game setting it itself) */
+typedef struct MemPatch {
+    uint32_t va;
+    uint8_t len, old[16], put[16];
+    bool logged;
+} MemPatch;
+static GArray *mem_patches;
+static uint32_t mem_patch_title;
+static bool jmp_hex(const char *hex, GByteArray *out);
+
+static void mem_patch_parse(const char *text, const char *name)
+{
+    g_auto(GStrv) lines = g_strsplit_set(text, "\r\n", -1);
+    for (char **l = lines; *l; l++) {
+        char *s = g_strstrip(*l);
+        char *colon = strchr(s, ':'), *arrow = colon ? strstr(colon, "->") : NULL;
+        if (g_ascii_strncasecmp(s, "0x", 2) || !arrow) {
+            continue; /* comments, key=value and default.xbe lines */
+        }
+        *colon = *arrow = '\0';
+        char *end;
+        const guint64 va = g_ascii_strtoull(s + 2, &end, 16);
+        g_autoptr(GByteArray) old = g_byte_array_new();
+        g_autoptr(GByteArray) put = g_byte_array_new();
+        if (*end || end == s + 2 || va > UINT32_MAX ||
+            !jmp_hex(g_strstrip(colon + 1), old) ||
+            !jmp_hex(g_strstrip(arrow + 2), put) || !old->len ||
+            old->len != put->len || old->len > 16) {
+            LRLOG_ERROR("[xemu] Memory patch %s: a line is not valid\n", name);
+            continue;
+        }
+        MemPatch p = { .va = (uint32_t)va, .len = old->len };
+        memcpy(p.old, old->data, old->len);
+        memcpy(p.put, put->data, put->len);
+        if (!mem_patches) {
+            mem_patches = g_array_new(false, false, sizeof(MemPatch));
+        }
+        g_array_append_val(mem_patches, p);
+    }
+}
+
+/* vCPU thread: the memory lines put in while the content's game runs */
+static void mem_patch_on_cpu(CPUState *cs, run_on_cpu_data data)
+{
+    uint32_t cert, tid;
+    if (!mem_patches || cpu_memory_rw_debug(cs, 0x10118, &cert, 4, false) ||
+        cpu_memory_rw_debug(cs, cert + 8, &tid, 4, false) ||
+        tid != mem_patch_title) {
+        return;
+    }
+    for (guint i = 0; i < mem_patches->len; i++) {
+        MemPatch *p = &g_array_index(mem_patches, MemPatch, i);
+        uint8_t cur[16];
+        if (!cpu_memory_rw_debug(cs, p->va, cur, p->len, false) &&
+            !memcmp(cur, p->old, p->len) &&
+            !cpu_memory_rw_debug(cs, p->va, p->put, p->len, true) &&
+            !p->logged) {
+            p->logged = true;
+            LRLOG_INFO("[xemu] Memory patch put in at 0x%08X\n", p->va);
+        }
+    }
 }
 
 /* The game a patch file is for: its name up to " (" or the extension */
 /* The game's name in a patch's file name: before " (" as XboxGraphicalPatches
  * names them, before " {" or " [" as Jay's Magic Patches do ("Dynasty
  * Warriors 3 {Widescreen} (All Regions) [Esppiral].JMP") */
-static char *patch_game(const char *file)
+static char *patch_game_cut(const char *file, bool paren)
 {
     char *g = g_strdup(file);
     char *cut = NULL;
     static const char *const marks[] = { " (", " {", " [" };
-    for (size_t i = 0; i < ARRAY_SIZE(marks); i++) {
+    for (size_t i = paren ? 0 : 1; i < ARRAY_SIZE(marks); i++) {
         char *m = strstr(g, marks[i]);
         if (m && (!cut || m < cut)) {
             cut = m;
@@ -2486,9 +3166,18 @@ static char *patch_game(const char *file)
     return g;
 }
 
-static bool patch_is_for(const char *file, uint32_t title_id, const char *title_norm)
+static char *patch_game(const char *file)
 {
-    g_autofree char *game = patch_game(file);
+    return patch_game_cut(file, true);
+}
+
+/* The loaded game's title ID and name as patch_name_norm makes it, for the
+ * Patch Manager's labels */
+static uint32_t patch_title_id;
+static char *patch_title_norm;
+
+static bool patch_game_is(const char *game, uint32_t title_id, const char *title_norm)
+{
     g_autofree char *norm = patch_name_norm(game);
     if (!norm[0]) {
         return false;
@@ -2499,6 +3188,43 @@ static bool patch_is_for(const char *file, uint32_t title_id, const char *title_
     for (size_t i = 0; i < ARRAY_SIZE(libretro_xdb_titles); i++) {
         if (libretro_xdb_titles[i].title_id == title_id &&
             !strcmp(libretro_xdb_titles[i].name, norm)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The game's name in a patch file's name, as patch_game, but up to " {" or
+ * " [" when it is the game's with its " (": Patch Debug names its files by
+ * the XBE's title, "FROM RUSSIA WITH LOVE (TM) {Pass 2}.jmp" (NNshi) */
+static char *patch_game_for(const char *file, uint32_t title_id, const char *title_norm)
+{
+    char *game = patch_game(file);
+    if (patch_game_is(game, title_id, title_norm)) {
+        return game;
+    }
+    char *whole = patch_game_cut(file, false);
+    if (strcmp(whole, game) && patch_game_is(whole, title_id, title_norm)) {
+        g_free(game);
+        return whole;
+    }
+    g_free(whole);
+    return game;
+}
+
+static bool patch_is_for(const char *file, uint32_t title_id, const char *title_norm)
+{
+    g_autofree char *game = patch_game_for(file, title_id, title_norm);
+    return patch_game_is(game, title_id, title_norm);
+}
+
+/* xdb has a game of the name in this patch file's name */
+static bool xdb_knows(const char *file)
+{
+    g_autofree char *game = patch_game(file);
+    g_autofree char *norm = patch_name_norm(game);
+    for (size_t i = 0; i < ARRAY_SIZE(libretro_xdb_titles); i++) {
+        if (!strcmp(libretro_xdb_titles[i].name, norm)) {
             return true;
         }
     }
@@ -2553,7 +3279,7 @@ static void patch_options_register(void)
     for (guint i = 0; i < patch_files->len; i++) {
         const char *file = patch_files->pdata[i];
         struct retro_core_option_v2_definition *d = &defs[n_defs + i];
-        g_autofree char *game = patch_game(file);
+        g_autofree char *game = patch_game_for(file, patch_title_id, patch_title_norm);
         const char *label = file + strlen(game);
         d->key = patch_option_key(file);
         /* "16-9 Widescreen Patch" out of "Game (16-9 Widescreen Patch).ips",
@@ -2586,7 +3312,7 @@ static void patch_options_register(void)
     if (patch_files->len) {
         cats[n_cats].key = "patches";
         cats[n_cats].desc = "Patch Manager (Restart)";
-        cats[n_cats].info = "This game's patches, applied to its default.xbe when it starts: the 16:9, 60 FPS and miscellaneous ones of XboxGraphicalPatches and the 16:9 ones of its OgXHD database bundled with the core, and those in system/xemu/patches.";
+        cats[n_cats].info = "This game's patches, applied to its default.xbe when it starts: the 16:9, 60 FPS and miscellaneous ones of XboxGraphicalPatches and the 16:9 ones of its OgXHD database, hakuX's 60 fps mods, Jay's 16:9 and 60 FPS .jmp patches and the ones made with Patch Debug bundled with the core, and those in system/xemu/patches.";
     }
     opts.categories = cats;
     opts.definitions = defs;
@@ -2608,12 +3334,8 @@ static void patch_options_register(void)
  * has to be in it; one that writes at offsets is for the regions its
  * "region=" line names ("All Regions", "GLOBAL", "NTSC+PAL", "JPN"...), any
  * when it names none it knows */
-static bool jmp_listed(const char *path, uint32_t regions)
+static bool jmp_text_listed(const char *text, uint32_t regions)
 {
-    g_autofree char *text = NULL;
-    if (!g_file_get_contents(path, &text, NULL, NULL)) {
-        return false;
-    }
     g_auto(GStrv) lines = g_strsplit_set(text, "\r\n", -1);
     g_autofree char *region = NULL;
     bool offsets = false;
@@ -2643,6 +3365,15 @@ static bool jmp_listed(const char *path, uint32_t regions)
     return !named || (named & regions);
 }
 
+static bool jmp_listed(const char *path, uint32_t regions)
+{
+    g_autofree char *text = NULL;
+    if (!g_file_get_contents(path, &text, NULL, NULL)) {
+        return false;
+    }
+    return jmp_text_listed(text, regions);
+}
+
 /* The content's patches and the ones switched on; at load, before the
  * machine takes its disc */
 static void patch_manager_load(const char *image, bool chihiro)
@@ -2658,9 +3389,13 @@ static void patch_manager_load(const char *image, bool chihiro)
     g_autofree char *title_name = NULL;
     g_autofree char *dir = system_dir[0] ? g_strdup_printf("%s/xemu/patches", system_dir) : NULL;
     GDir *d = dir ? g_dir_open(dir, 0, NULL) : NULL;
-    if (!chihiro && image && image[0] && !strstr(image, "://") &&
+    patch_title_id = 0;
+    g_clear_pointer(&patch_title_norm, g_free);
+    if (!chihiro && image && image[0] &&
         xiso_title(image, &title_id, &title_name, &regions, &version)) {
         g_autofree char *title_norm = patch_name_norm(title_name);
+        patch_title_id = title_id;
+        patch_title_norm = g_strdup(title_norm);
         /* XboxGraphicalPatches' IPS patches are for the North American
          * releases: on a PAL or Japanese one, which can have the same title
          * ID, they kept games from booting or did nothing (NNshi). A BPS
@@ -2674,7 +3409,8 @@ static void patch_manager_load(const char *image, bool chihiro)
             g_autofree char *lower = g_ascii_strdown(n, -1);
             g_autofree char *path = g_strdup_printf("%s/%s", dir, n);
             if (((g_str_has_suffix(lower, ".ips") && north_america) ||
-                 (g_str_has_suffix(lower, ".jmp") && jmp_listed(path, regions)) ||
+                 ((g_str_has_suffix(lower, ".jmp") || g_str_has_suffix(lower, ".mem")) &&
+                  jmp_listed(path, regions)) ||
                  g_str_has_suffix(lower, ".bps")) &&
                 !strstr(lower, "apply to") && patch_is_for(n, title_id, title_norm)) {
                 g_ptr_array_add(patch_files, g_strdup(n));
@@ -2694,13 +3430,23 @@ static void patch_manager_load(const char *image, bool chihiro)
             for (guint j = 0; j < patch_files->len && !have; j++) {
                 have = !g_ascii_strcasecmp(patch_files->pdata[j], bn);
             }
-            /* a .wdb by its title ID: its bytes to find check the release */
+            /* a .wdb (OgXHD) by the game's name, as the others, or by its
+             * title ID when xdb does not know its name: wdb.dat has wrong
+             * IDs (TimeSplitters 2 45530009, the North American XBE
+             * 4553000A; Blood Omen 2 04553006; The Matrix: Path of Neo and
+             * Medal of Honor: Frontline swapped). Its bytes to find check
+             * the release. Listed beside any other 16:9 patch of the game,
+             * so that both can be tried (NNshi) */
             const bool wdb = g_str_has_suffix(lower, ".wdb");
+            const unsigned int bversion = libretro_bundled_patches[i].version;
             const bool listed =
-                wdb ? libretro_bundled_patches[i].title_id == title_id
-                    : ((g_str_has_suffix(lower, ".ips") && north_america) ||
-                       g_str_has_suffix(lower, ".bps")) &&
-                      !strstr(lower, "apply to") && patch_is_for(bn, title_id, title_norm);
+                (!bversion || bversion == version) &&
+                (wdb ? (patch_is_for(bn, title_id, title_norm) ||
+                        (libretro_bundled_patches[i].title_id == title_id &&
+                         !xdb_knows(bn)))
+                     : ((g_str_has_suffix(lower, ".ips") && north_america) ||
+                        g_str_has_suffix(lower, ".bps")) &&
+                       !strstr(lower, "apply to") && patch_is_for(bn, title_id, title_norm));
             if (!have && listed) {
                 g_ptr_array_add(patch_files, g_strdup(bn));
                 g_hash_table_add(patch_bundled, g_strdup(bn));
@@ -2721,6 +3467,41 @@ static void patch_manager_load(const char *image, bool chihiro)
                 g_hash_table_add(patch_bundled, g_strdup(hn));
             }
         }
+        /* the ones made with Patch Debug (ui/libretro-patches): by title
+         * ID and version too, the release they were made on */
+        for (size_t i = 0; i < ARRAY_SIZE(libretro_title_patches) &&
+                           patch_files->len < PATCH_OPTIONS_MAX; i++) {
+            const char *tn = libretro_title_patches[i].name;
+            bool have = false;
+            for (guint j = 0; j < patch_files->len && !have; j++) {
+                have = !g_ascii_strcasecmp(patch_files->pdata[j], tn);
+            }
+            if (!have && libretro_title_patches[i].title_id == title_id &&
+                libretro_title_patches[i].version == version) {
+                g_ptr_array_add(patch_files, g_strdup(tn));
+                g_hash_table_add(patch_bundled, g_strdup(tn));
+            }
+        }
+        /* Jay's (ui/libretro-jay-patches), listed as a .jmp in
+         * system/xemu/patches is, or by the title ID of their "version="
+         * line */
+        for (size_t i = 0; i < ARRAY_SIZE(libretro_jay_patches) &&
+                           patch_files->len < PATCH_OPTIONS_MAX; i++) {
+            const LibretroJayPatch *jp = &libretro_jay_patches[i];
+            bool have = false;
+            for (guint j = 0; j < patch_files->len && !have; j++) {
+                have = !g_ascii_strcasecmp(patch_files->pdata[j], jp->name);
+            }
+            if (have || (!patch_is_for(jp->name, title_id, title_norm) &&
+                         (!jp->title_id || jp->title_id != title_id))) {
+                continue;
+            }
+            g_autofree char *text = g_strndup((const char *)jp->data, jp->size);
+            if (jmp_text_listed(text, regions)) {
+                g_ptr_array_add(patch_files, g_strdup(jp->name));
+                g_hash_table_add(patch_bundled, g_strdup(jp->name));
+            }
+        }
         g_ptr_array_sort(patch_files, patch_name_cmp);
     }
     if (d) {
@@ -2728,6 +3509,8 @@ static void patch_manager_load(const char *image, bool chihiro)
     }
     patch_options_register();
     patched_widescreen = false;
+    g_clear_pointer(&mem_patches, g_array_unref);
+    mem_patch_title = title_id;
     for (guint i = 0; i < patch_files->len; i++) {
         const char *file = patch_files->pdata[i];
         g_autofree char *key = patch_option_key(file);
@@ -2738,6 +3521,29 @@ static void patch_manager_load(const char *image, bool chihiro)
             if (strstr(lower, "widescreen") || strstr(lower, "16-9")) {
                 patched_widescreen = true;
                 LRLOG_INFO("[xemu] Widescreen patch on (%s): Aspect Ratio Auto is 16:9\n", file);
+            }
+            const bool mem = g_str_has_suffix(lower, ".mem");
+            /* a .mem, and a .jmp's memory lines, from the patches folder or
+             * from the core's own (Midnight Club 3's tick, NNshi) */
+            if (mem || g_str_has_suffix(lower, ".jmp")) {
+                const unsigned char *bdata;
+                unsigned int bsize;
+                if (g_hash_table_contains(patch_bundled, file)) {
+                    if (bundled_data(file, &bdata, &bsize)) {
+                        g_autofree char *text = g_strndup((const char *)bdata,
+                                                          bsize);
+                        mem_patch_parse(text, file);
+                    }
+                } else {
+                    g_autofree char *path = g_strdup_printf("%s/%s", dir, file);
+                    g_autofree char *text = NULL;
+                    if (g_file_get_contents(path, &text, NULL, NULL)) {
+                        mem_patch_parse(text, file);
+                    }
+                }
+            }
+            if (mem) {
+                continue; /* put in memory, not into default.xbe */
             }
             g_ptr_array_add(patch_enabled, g_hash_table_contains(patch_bundled, file)
                                                ? g_strdup_printf("bundled:%s", file)
@@ -2948,15 +3754,16 @@ static int xbe_apply_wdb(uint8_t *xbe, size_t size, const char *text, const char
     return changed;
 }
 
-static int xbe_apply_jmp(uint8_t *xbe, size_t size, const char *text, const char *name)
+static int xbe_apply_jmp(uint8_t *xbe, size_t size, const char *text, const char *name,
+                         bool offsets)
 {
     g_auto(GStrv) lines = g_strsplit_set(text, "\r\n", -1);
     g_autoptr(GByteArray) find = NULL;
     int records = 0;
     for (char **l = lines; *l; l++) {
         char *s = g_strstrip(*l);
-        if (!s[0] || s[0] == '#' || strchr(s, '=')) {
-            continue; /* comments and key=value lines */
+        if (!s[0] || s[0] == '#' || strchr(s, '=') || strstr(s, "->")) {
+            continue; /* comments, key=value lines and memory lines */
         }
         g_autoptr(GByteArray) bytes = g_byte_array_new();
         char *colon = strchr(s, ':');
@@ -2968,6 +3775,9 @@ static int xbe_apply_jmp(uint8_t *xbe, size_t size, const char *text, const char
             if (*end || end == off_text || !jmp_hex(g_strstrip(colon + 1), bytes) ||
                 off + bytes->len > size) {
                 return -1;
+            }
+            if (!offsets) {
+                continue; /* an offset is default.xbe's, not another XBE's */
             }
             memcpy(xbe + off, bytes->data, bytes->len);
             records++;
@@ -2992,7 +3802,7 @@ static int xbe_apply_jmp(uint8_t *xbe, size_t size, const char *text, const char
             }
             if (!at) {
                 LRLOG_ERROR("[xemu] XBE patch %s: bytes to find on line %u are not in "
-                            "this default.xbe\n", name, (unsigned)(l - lines));
+                            "this XBE\n", name, (unsigned)(l - lines));
                 return -2;
             }
             memcpy((uint8_t *)at, bytes->data, bytes->len);
@@ -3109,6 +3919,62 @@ static int xbe_apply_hakux(uint8_t *xbe, size_t size, const char *text, const ch
     return records ? records : -1;
 }
 
+/* The XBEs other than default.xbe that a .jmp's notes name ("This patch needs
+ * to be applied to ALL of the following xbes ...<br>default.xbe<br>
+ * TopSpin(Game).xbe<br>..."): the pieces between HTML tags that end in .xbe.
+ * Top Spin launches eight of them, each with the 4:3 constant (NNshi). */
+static void jmp_other_xbes(const char *text, GPtrArray *out)
+{
+    g_auto(GStrv) lines = g_strsplit_set(text, "\r\n", -1);
+    for (char **l = lines; *l; l++) {
+        char *s = g_strstrip(*l);
+        if (g_ascii_strncasecmp(s, "notes=", 6)) {
+            continue;
+        }
+        g_auto(GStrv) parts = g_strsplit_set(s + 6, "<>", -1);
+        for (char **p = parts; *p; p++) {
+            char *n = g_strstrip(*p);
+            const size_t len = strlen(n);
+            if (len > 4 && len < 64 && !g_ascii_strcasecmp(n + len - 4, ".xbe") &&
+                g_ascii_strcasecmp(n, "default.xbe") && !strpbrk(n, "/\\:")) {
+                bool have = false;
+                for (guint i = 0; i < out->len && !have; i++) {
+                    have = !g_ascii_strcasecmp(out->pdata[i], n);
+                }
+                if (!have) {
+                    g_ptr_array_add(out, g_strdup(n));
+                }
+            }
+        }
+    }
+}
+
+/* A patch's bytes, with a NUL after them (.jmp, .wdb and .hakux are read as
+ * text): a bundled one by its name, else the file */
+static bool patch_data(const char *f, char **data, gsize *n)
+{
+    if (g_str_has_prefix(f, "bundled:")) {
+        const unsigned char *bd;
+        unsigned int bn;
+        if (!bundled_data(f + strlen("bundled:"), &bd, &bn)) {
+            return false;
+        }
+        *data = g_malloc0(bn + 1);
+        memcpy(*data, bd, bn);
+        *n = bn;
+        return true;
+    }
+    return g_file_get_contents(f, data, n, NULL);
+}
+
+/* An XBE of the image in the clusters read around it */
+typedef struct PatchTarget {
+    char *name;
+    int64_t off, start, end;
+    uint32_t size;
+    GPtrArray *jmps; /* the .jmp patches whose notes name it */
+} PatchTarget;
+
 /* The overlay with image's default.xbe patched, for the drive to open
  * (system/vl.c, xemu_libretro_change_disc); its path, or NULL without
  * patches or when none applied. offset is the game partition's in a Redump
@@ -3123,8 +3989,15 @@ char *xemu_libretro_xbe_patched(const char *image, uint64_t offset)
     QDict *opts = qdict_new();
     qdict_put_str(opts, "driver", "raw");
     qdict_put_int(opts, "offset", (int64_t)offset);
-    qdict_put_str(opts, "file.driver", "file");
-    qdict_put_str(opts, "file.filename", image);
+    if (chd_disc_path_is_chd(image)) {
+        /* the disc out of the CHD, as the drive reads it (system/vl.c) */
+        qdict_put_str(opts, "file.driver", "chd");
+        qdict_put_str(opts, "file.file.driver", "file");
+        qdict_put_str(opts, "file.file.filename", image);
+    } else {
+        qdict_put_str(opts, "file.driver", "file");
+        qdict_put_str(opts, "file.filename", image);
+    }
     BlockBackend *iso = blk_new_open(NULL, NULL, opts, 0, &err);
     if (!iso) {
         LRLOG_ERROR("[xemu] XBE patches: cannot open %s: %s\n", image, error_get_pretty(err));
@@ -3132,66 +4005,118 @@ char *xemu_libretro_xbe_patched(const char *image, uint64_t offset)
         return NULL;
     }
     char *overlay = NULL;
-    uint8_t *buf = NULL;
     uint32_t sector, size;
+    g_autoptr(GArray) targets = g_array_new(false, true, sizeof(PatchTarget));
+    g_autoptr(GPtrArray) bufs = g_ptr_array_new_with_free_func(g_free);
     if (!xiso_find_xbe(xiso_blk_read, iso, &sector, &size) || !size) {
         LRLOG_ERROR("[xemu] XBE patches: no default.xbe found in %s\n", image);
         goto out;
     }
-    const int64_t xbe_off = (int64_t)sector * XISO_SECTOR;
-    const int64_t start = xbe_off & ~(int64_t)(XBE_PATCH_CLUSTER - 1);
     const int64_t total = blk_getlength(iso);
-    int64_t end = (xbe_off + size + XBE_PATCH_CLUSTER - 1) & ~(int64_t)(XBE_PATCH_CLUSTER - 1);
-    end = MIN(end, total);
-    buf = g_malloc(end - start);
-    if (blk_pread(iso, start, end - start, buf, 0) < 0) {
-        goto out;
+    /* default.xbe, then the other XBEs the .jmps switched on name, each
+     * with the patches that name it */
+    {
+        PatchTarget t = { g_strdup("default.xbe"), (int64_t)sector * XISO_SECTOR, 0, 0, size, NULL };
+        g_array_append_val(targets, t);
     }
-    uint8_t *xbe = buf + (xbe_off - start);
-    int applied = 0;
     for (guint i = 0; i < files->len; i++) {
         const char *f = files->pdata[i];
+        g_autofree char *lower = g_ascii_strdown(f, -1);
         g_autofree char *data = NULL;
         gsize n;
-        if (g_str_has_prefix(f, "bundled:")) {
-            const unsigned char *bd;
-            unsigned int bn;
-            if (!bundled_data(f + strlen("bundled:"), &bd, &bn)) {
+        if (!g_str_has_suffix(lower, ".jmp") || !patch_data(f, &data, &n)) {
+            continue;
+        }
+        g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+        jmp_other_xbes(data, names);
+        for (guint j = 0; j < names->len; j++) {
+            const char *xn = names->pdata[j];
+            PatchTarget *t = NULL;
+            for (guint k = 1; k < targets->len && !t; k++) {
+                PatchTarget *c = &g_array_index(targets, PatchTarget, k);
+                t = g_ascii_strcasecmp(c->name, xn) ? NULL : c;
+            }
+            if (!t) {
+                uint32_t xs, xsz;
+                if (!xiso_find_file(xiso_blk_read, iso, xn, &xs, &xsz) || !xsz) {
+                    LRLOG_INFO("[xemu] XBE patch %s: %s is not in this image\n", f, xn);
+                    continue;
+                }
+                PatchTarget nt = { g_strdup(xn), (int64_t)xs * XISO_SECTOR, 0, 0, xsz,
+                                   g_ptr_array_new() };
+                g_array_append_val(targets, nt);
+                t = &g_array_index(targets, PatchTarget, targets->len - 1);
+            }
+            g_ptr_array_add(t->jmps, (gpointer)f);
+        }
+    }
+    /* the whole clusters each XBE is in */
+    for (guint k = 0; k < targets->len; k++) {
+        PatchTarget *t = &g_array_index(targets, PatchTarget, k);
+        t->start = t->off & ~(int64_t)(XBE_PATCH_CLUSTER - 1);
+        t->end = MIN((t->off + t->size + XBE_PATCH_CLUSTER - 1) & ~(int64_t)(XBE_PATCH_CLUSTER - 1),
+                     total);
+    }
+    for (guint k = 0; k < targets->len; k++) {
+        PatchTarget *t = &g_array_index(targets, PatchTarget, k);
+        uint8_t *b = g_malloc(t->end - t->start);
+        g_ptr_array_add(bufs, b);
+        if (blk_pread(iso, t->start, t->end - t->start, b, 0) < 0) {
+            goto out;
+        }
+    }
+    int applied = 0;
+    for (guint k = 0; k < targets->len; k++) {
+        PatchTarget *t = &g_array_index(targets, PatchTarget, k);
+        uint8_t *xbe = (uint8_t *)bufs->pdata[k] + (t->off - t->start);
+        GPtrArray *list = t->jmps ? t->jmps : files;
+        for (guint i = 0; i < list->len; i++) {
+            const char *f = list->pdata[i];
+            g_autofree char *data = NULL;
+            gsize n;
+            if (!patch_data(f, &data, &n)) {
                 continue;
             }
-            /* with a NUL after it: .jmp, .wdb and .hakux are read as text */
-            data = g_malloc0(bn + 1);
-            memcpy(data, bd, bn);
-            n = bn;
-        } else if (!g_file_get_contents(f, &data, &n, NULL)) {
-            continue;
+            /* each patch on a copy, so one that fails leaves no half of itself */
+            g_autofree uint8_t *copy = g_memdup2(xbe, t->size);
+            g_autofree char *lower = g_ascii_strdown(f, -1);
+            const bool find_bytes = g_str_has_suffix(lower, ".jmp") || g_str_has_suffix(lower, ".wdb") ||
+                                    g_str_has_suffix(lower, ".hakux");
+            const int r = g_str_has_suffix(lower, ".hakux") ? xbe_apply_hakux(copy, t->size, data, f)
+                        : g_str_has_suffix(lower, ".jmp") ? xbe_apply_jmp(copy, t->size, data, f, !t->jmps)
+                        : g_str_has_suffix(lower, ".wdb") ? xbe_apply_wdb(copy, t->size, data, f)
+                        : g_str_has_suffix(lower, ".bps") ? xbe_apply_bps(copy, t->size, (const uint8_t *)data, n)
+                        : xbe_apply_ips(copy, t->size, (const uint8_t *)data, n);
+            if (r == -2) {
+                LRLOG_ERROR("[xemu] XBE patch %s not applied to %s: it is for another "
+                            "release's (%s)\n", f, t->name, find_bytes ? "bytes not found" : "CRC");
+                continue;
+            }
+            if (r < 0) {
+                LRLOG_ERROR("[xemu] XBE patch %s not applied to %s: not a valid patch, or "
+                            "it writes past the XBE's end\n", f, t->name);
+                continue;
+            }
+            memcpy(xbe, copy, t->size);
+            applied++;
+            LRLOG_INFO("[xemu] XBE patch %s applied to %s (%d changes)\n", f, t->name, r);
         }
-        /* each patch on a copy, so one that fails leaves no half of itself */
-        g_autofree uint8_t *copy = g_memdup2(xbe, size);
-        g_autofree char *lower = g_ascii_strdown(f, -1);
-        const bool find_bytes = g_str_has_suffix(lower, ".jmp") || g_str_has_suffix(lower, ".wdb") ||
-                                g_str_has_suffix(lower, ".hakux");
-        const int r = g_str_has_suffix(lower, ".hakux") ? xbe_apply_hakux(copy, size, data, f)
-                    : g_str_has_suffix(lower, ".jmp") ? xbe_apply_jmp(copy, size, data, f)
-                    : g_str_has_suffix(lower, ".wdb") ? xbe_apply_wdb(copy, size, data, f)
-                    : g_str_has_suffix(lower, ".bps") ? xbe_apply_bps(copy, size, (const uint8_t *)data, n)
-                    : xbe_apply_ips(copy, size, (const uint8_t *)data, n);
-        if (r == -2) {
-            LRLOG_ERROR("[xemu] XBE patch %s not applied: it is for another release's "
-                        "default.xbe (%s)\n", f, find_bytes ? "bytes not found" : "CRC");
-            continue;
-        }
-        if (r < 0) {
-            LRLOG_ERROR("[xemu] XBE patch %s not applied: not a valid patch, or it "
-                        "writes past default.xbe's end\n", f);
-            continue;
-        }
-        memcpy(xbe, copy, size);
-        applied++;
-        LRLOG_INFO("[xemu] XBE patch %s applied (%d changes)\n", f, r);
     }
     if (!applied) {
         goto out;
+    }
+    /* XBEs sharing a cluster: each later buffer takes the bytes of the
+     * earlier ones' XBEs that lie in it, so writing them in turn loses none */
+    for (guint k = 1; k < targets->len; k++) {
+        PatchTarget *t = &g_array_index(targets, PatchTarget, k);
+        for (guint e = 0; e < k; e++) {
+            PatchTarget *u = &g_array_index(targets, PatchTarget, e);
+            const int64_t a = MAX(t->start, u->off), z = MIN(t->end, u->off + (int64_t)u->size);
+            if (a < z) {
+                memcpy((uint8_t *)bufs->pdata[k] + (a - t->start),
+                       (uint8_t *)bufs->pdata[e] + (a - u->start), z - a);
+            }
+        }
     }
 
     overlay = g_strdup_printf("%s/xemu/patched_disc.qcow2", system_dir);
@@ -3208,8 +4133,12 @@ char *xemu_libretro_xbe_patched(const char *image, uint64_t offset)
     BlockBackend *out_blk = blk_new_open(overlay, NULL, oopts, BDRV_O_RDWR, &err);
     /* whole clusters with the image's own bytes around the XBE: a partial
      * one would read as zeros where it was not written */
-    if (!out_blk || blk_pwrite(out_blk, start, end - start, buf, 0) < 0 ||
-        blk_flush(out_blk) < 0) {
+    bool written = out_blk != NULL;
+    for (guint k = 0; written && k < targets->len; k++) {
+        PatchTarget *t = &g_array_index(targets, PatchTarget, k);
+        written = blk_pwrite(out_blk, t->start, t->end - t->start, bufs->pdata[k], 0) >= 0;
+    }
+    if (!written || blk_flush(out_blk) < 0) {
         LRLOG_ERROR("[xemu] XBE patches: cannot write %s\n", overlay);
         if (err) {
             error_free(err);
@@ -3220,7 +4149,13 @@ char *xemu_libretro_xbe_patched(const char *image, uint64_t offset)
         blk_unref(out_blk);
     }
 out:
-    g_free(buf);
+    for (guint k = 0; k < targets->len; k++) {
+        PatchTarget *t = &g_array_index(targets, PatchTarget, k);
+        g_free(t->name);
+        if (t->jmps) {
+            g_ptr_array_unref(t->jmps);
+        }
+    }
     blk_unref(iso);
     return overlay;
 }
@@ -3284,12 +4219,23 @@ static bool hdd_copy_used(BlockBackend *blk, const char *path, int64_t size)
     return ok;
 }
 
-static BlockDriverState *hdd_open(const char *path, int flags)
+/* The common image, as the drive had it: under an xbox-split node (without
+ * a game image: Trim runs only after the dashboard) when it was one, so the
+ * next content can put its cache image in again */
+static BlockDriverState *hdd_open(const char *path, int flags, bool split)
 {
     Error *err = NULL;
     QDict *opts = qdict_new();
-    qdict_put_str(opts, "driver", "qcow2");
-    BlockDriverState *bs = bdrv_open(path, NULL, opts, flags, &err);
+    BlockDriverState *bs;
+    if (split) {
+        qdict_put_str(opts, "driver", "xbox-split");
+        qdict_put_str(opts, "file.driver", "qcow2");
+        qdict_put_str(opts, "file.file.filename", path);
+        bs = bdrv_open(NULL, NULL, opts, flags, &err);
+    } else {
+        qdict_put_str(opts, "driver", "qcow2");
+        bs = bdrv_open(path, NULL, opts, flags, &err);
+    }
     if (!bs) {
         LRLOG_ERROR("[xemu] Trim HDD: cannot open %s: %s\n", path, error_get_pretty(err));
         error_free(err);
@@ -3305,6 +4251,23 @@ static void hdd_trim(void)
     BlockDriverState *bs = blk ? blk_bs(blk) : NULL;
     if (!bs || !path || !path[0]) {
         return;
+    }
+    /* A game's cache image goes off the disk first, as for the dashboard:
+     * the drive then reads and writes the common image's X, Y and Z, which
+     * no game uses any more, and the trim empties those and copies only the
+     * common image. The next content puts its own cache image in again
+     * (NNshi: Trim worked only after the dashboard) */
+    if (xemu_libretro_hdd_cache_path[0] &&
+        !g_strcmp0(bdrv_get_format_name(bs), "xbox-split")) {
+        extern int xbox_split_set_game(BlockDriverState *bs, const char *path,
+                                       Error **errp);
+        Error *err = NULL;
+        if (xbox_split_set_game(bs, NULL, &err) < 0) {
+            LRLOG_ERROR("[xemu] Trim HDD: cannot take the game cache off: %s\n",
+                        err ? error_get_pretty(err) : "?");
+            error_free(err);
+            return;
+        }
     }
     if (hdd_has_snapshot(bs)) {
         LRLOG_INFO("[xemu] Trim HDD: skipped, the image holds a savestate\n");
@@ -3333,6 +4296,7 @@ static void hdd_trim(void)
 
     /* The new image in the old one's place, under the same drive */
     const int flags = bdrv_get_flags(bs);
+    const bool split = !g_strcmp0(bdrv_get_format_name(bs), "xbox-split");
     blk_remove_bs(blk);
     bool replaced = g_rename(path, bak) == 0;
     if (replaced && g_rename(tmp, path) != 0) {
@@ -3343,7 +4307,7 @@ static void hdd_trim(void)
         LRLOG_ERROR("[xemu] Trim HDD: cannot replace the image, the old one is kept\n");
         g_remove(tmp);
     }
-    BlockDriverState *nbs = hdd_open(path, flags);
+    BlockDriverState *nbs = hdd_open(path, flags, split);
     Error *err = NULL;
     if (!nbs || blk_insert_bs(blk, nbs, &err) < 0) {
         if (err) {
@@ -3359,7 +4323,7 @@ static void hdd_trim(void)
             LRLOG_ERROR("[xemu] Trim HDD: the new image did not open, the old one is put back\n");
             g_remove(path);
             g_rename(bak, path);
-            nbs = hdd_open(path, flags);
+            nbs = hdd_open(path, flags, split);
             if (nbs) {
                 blk_insert_bs(blk, nbs, NULL);
             }
@@ -3417,6 +4381,18 @@ static bool update_option_display(void)
     return true;
 }
 
+/* QEMU's error_report lines (util/error-report.c) into the frontend's log:
+ * 0 error, 1 warning, 2 info */
+extern void (*xemu_error_report_hook)(int type, const char *msg);
+static void libretro_error_report(int type, const char *msg)
+{
+    if (log_cb) {
+        log_cb(type == 0 ? RETRO_LOG_ERROR :
+               type == 1 ? RETRO_LOG_WARN : RETRO_LOG_INFO,
+               "[xemu] %s\n", msg);
+    }
+}
+
 RETRO_API void retro_set_environment(retro_environment_t cb)
 {
     environ_cb = cb;
@@ -3434,6 +4410,7 @@ RETRO_API void retro_set_environment(retro_environment_t cb)
     struct retro_log_callback log;
     if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log)) {
         log_cb = log.log;
+        xemu_error_report_hook = libretro_error_report;
     }
     LRLOG_INFO("[xemu] retro_set_environment called\n");
 
@@ -3514,7 +4491,7 @@ RETRO_API void retro_get_system_info(struct retro_system_info *info)
     memset(info, 0, sizeof(*info));
     info->library_name     = "xemu";
     info->library_version  = xemu_libretro_version;
-    info->valid_extensions = "iso|xiso|bin";
+    info->valid_extensions = "iso|xiso|bin|chd";
     info->need_fullpath    = true;
     info->block_extract    = true;
 }
@@ -3540,6 +4517,140 @@ RETRO_API void retro_get_system_av_info(struct retro_system_av_info *info)
     info->timing.sample_rate    = 48000.0;
 }
 
+/* Taking the core down (retro_deinit), so that the frontend can unload it:
+ * the next game then gets a fresh copy, another machine included. Standalone
+ * never does this, its exit() ends QEMU's threads and frees its memory; here
+ * every thread is joined, what QEMU left with the process (signal handlers,
+ * exit handlers) taken back, and the large blocks of memory freed. The small
+ * ones, the devices' structs, are not: QEMU has no way to take a machine
+ * apart. If a step does not finish the core pins itself instead, and stays
+ * in memory with its threads, as it always did before. */
+static bool lr_core_spent; /* taken down, or pinned: no machine any more */
+
+static void lr_pin_core(void)
+{
+#ifdef _WIN32
+    HMODULE self;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                       GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       (LPCWSTR)(void *)lr_pin_core, &self);
+#else
+    Dl_info info;
+    /* A reference that is never dropped; RTLD_NODELETE keeps the
+     * object even past it */
+    if (dladdr((void *)lr_pin_core, &info) && info.dli_fname) {
+        dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+    }
+#endif
+}
+
+/* The exit functions of the devices with threads of their own */
+static void lr_exit_device(const char *type)
+{
+    Object *obj = object_resolve_path_type("", type, NULL);
+
+    if (obj) {
+        PCIDevice *dev = PCI_DEVICE(obj);
+        PCI_DEVICE_GET_CLASS(dev)->exit(dev);
+    }
+}
+
+typedef struct LrTeardown {
+    QemuSemaphore done;
+    const char *step; /* for the log, when it does not finish */
+    bool ok;
+} LrTeardown;
+
+/* The order of qemu_cleanup(), with the threads it leaves to exit() */
+static void *lr_teardown_fn(void *opaque)
+{
+    extern void qemu_libretro_run_exit_notifiers(void);
+    extern void qemu_libretro_free_ram(void);
+    extern void tcg_libretro_free_code(void);
+    extern void os_restore_signal_handling(void);
+    extern void xd_host_exit(void);
+    extern void xd_glue_exit(void);
+    LrTeardown *t = opaque;
+
+    if (machine_built) {
+        AioContext *ctx = qemu_get_aio_context();
+        CPUState *cpu;
+
+        rcu_register_thread();
+        bql_lock();
+        g_main_context_push_thread_default(qemu_main_context);
+
+        qatomic_set(&t->step, "vCPU");
+        CPU_FOREACH(cpu) {
+            cpu_remove_sync(cpu);
+        }
+        qatomic_set(&t->step, "nv2a");
+        lr_exit_device("nv2a");
+        qatomic_set(&t->step, "APU");
+        lr_exit_device("mcpx-apu");
+        qatomic_set(&t->step, "exit notifiers");
+        qemu_libretro_run_exit_notifiers();
+        qatomic_set(&t->step, "block devices");
+        bdrv_drain_all_begin();
+        job_cancel_sync_all();
+        bdrv_close_all();
+        qatomic_set(&t->step, "network");
+        net_cleanup();
+        qatomic_set(&t->step, "character devices");
+        qemu_chr_cleanup();
+        qatomic_set(&t->step, "worker threads");
+        thread_pool_free_aio(ctx->thread_pool);
+        ctx->thread_pool = NULL;
+        os_restore_signal_handling();
+        g_log_set_default_handler(g_log_default_handler, NULL);
+
+        g_main_context_pop_thread_default(qemu_main_context);
+        bql_unlock();
+        rcu_unregister_thread();
+    }
+
+    qatomic_set(&t->step, "RCU");
+    rcu_stop_thread();
+    if (machine_built) {
+        qatomic_set(&t->step, "memory");
+        tcg_libretro_free_code();
+        qemu_libretro_free_ram();
+#if XD_AVAILABLE
+        xd_glue_exit();
+        xd_host_exit();
+#endif
+    }
+    t->ok = true;
+    qemu_sem_post(&t->done);
+    return NULL;
+}
+
+static void lr_teardown(void)
+{
+    /* static: a teardown that hangs still uses it */
+    static LrTeardown t;
+    static QemuThread thread;
+
+    qemu_sem_init(&t.done, 0);
+    t.step = "start";
+    qemu_thread_create(&thread, "xemu-teardown", lr_teardown_fn, &t,
+                       QEMU_THREAD_JOINABLE);
+    if (qemu_sem_timedwait(&t.done, 15000) != 0) {
+        LRLOG_ERROR("[xemu] Taking the core down hangs at: %s; the core stays "
+                    "in memory\n", qatomic_read(&t.step));
+        lr_pin_core();
+        return;
+    }
+    qemu_thread_join(&thread);
+    qemu_sem_destroy(&t.done);
+    if (!qemu_thread_join_detached(5000)) {
+        LRLOG_ERROR("[xemu] A thread still runs; the core stays in memory\n");
+        lr_pin_core();
+        return;
+    }
+    LRLOG_INFO("[xemu] The core is taken down\n");
+}
+
 RETRO_API void retro_init(void)
 {
     LRLOG_INFO("[xemu] retro_init\n");
@@ -3548,33 +4659,6 @@ RETRO_API void retro_init(void)
      * scripts/xemu-version.py at configure time) */
     LRLOG_INFO("[xemu] xemu libretro core %s, built from commit %.9s\n",
                xemu_version, xemu_commit[0] ? xemu_commit : "unknown");
-
-    /* The core stays in memory once loaded. retro_unload_game joins only the
-     * emulation thread; QEMU's other threads (RCU, vCPU, nv2a) keep running
-     * - upstream never joins them either, its exit() ends them - and its
-     * atexit handlers stay registered, so when the frontend unloaded the
-     * core they ran on unmapped code and RetroArch crashed on close (and
-     * hung while the crash was dumped). Pinned, they end with the process,
-     * as in standalone. */
-    {
-#ifdef _WIN32
-        HMODULE self;
-        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_PIN,
-                                (LPCWSTR)(void *)retro_init, &self)) {
-            LRLOG_WARN("[xemu] could not keep the core loaded: error %lu\n",
-                       GetLastError());
-        }
-#else
-        Dl_info info;
-        /* A reference that is never dropped; RTLD_NODELETE keeps the
-         * object even past it */
-        if (!dladdr((void *)retro_init, &info) || !info.dli_fname ||
-            !dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE)) {
-            LRLOG_WARN("[xemu] could not keep the core loaded\n");
-        }
-#endif
-    }
 
     /* Initialize Windows TLS keys for __thread replacements */
 #if defined(LIBRETRO) && defined(_WIN32)
@@ -3610,15 +4694,94 @@ RETRO_API void retro_init(void)
     /* Initialize the GL readiness wait event early */
     extern void libretro_gl_init_wait_event(void);
     libretro_gl_init_wait_event();
+
+    if (!lr_core_spent) {
+        rcu_start_thread();
+    }
 }
 
 RETRO_API void retro_deinit(void)
 {
     LRLOG_INFO("[xemu] retro_deinit\n");
+    if (!lr_core_spent) {
+        lr_core_spent = true;
+        lr_teardown();
+    }
     game_loaded = false;
     emu_initialized = false;
     context_ready = false;
     use_vulkan = false;
+}
+
+/* Debug: Shift+F10 captures one guest frame in RenderDoc, from one of the
+ * game's flips to the next (pgraph.c calls xemu_lr_renderdoc_flip at each
+ * FLIP_STALL). RenderDoc's own capture key takes RetroArch's frames, which
+ * do not line up with the game's: NNshi needed 14 captures to land on one
+ * KOTOR frame. Only does something with RenderDoc injected; the API is
+ * looked up in the process, never loaded. RENDERDOC_API_1_1_2 is a table of
+ * function pointers: StartFrameCapture is entry 19, EndFrameCapture 21. */
+static void **rdoc_api;
+static int rdoc_state;          /* 0 idle, 1 armed, 2 capturing */
+
+static bool rdoc_lookup(void)
+{
+    typedef int (*get_api_t)(int version, void **out);
+    void *get = NULL;
+    if (rdoc_api) {
+        return true;
+    }
+#ifdef _WIN32
+    HMODULE m = GetModuleHandleA("renderdoc.dll");
+    if (m) {
+        get = (void *)GetProcAddress(m, "RENDERDOC_GetAPI");
+    }
+#else
+    void *m = dlopen("librenderdoc.so", RTLD_NOW | RTLD_NOLOAD);
+    if (m) {
+        get = dlsym(m, "RENDERDOC_GetAPI");
+    }
+#endif
+    if (!get || ((get_api_t)get)(10102, (void **)&rdoc_api) != 1) {
+        rdoc_api = NULL;
+    }
+    return rdoc_api != NULL;
+}
+
+void xemu_lr_renderdoc_flip(void)
+{
+    typedef void (*start_t)(void *device, void *wnd);
+    typedef unsigned (*end_t)(void *device, void *wnd);
+    const int s = qatomic_read(&rdoc_state);
+    if (s == 1) {
+        ((start_t)rdoc_api[19])(NULL, NULL);
+        qatomic_set(&rdoc_state, 2);
+    } else if (s == 2) {
+        const unsigned ok = ((end_t)rdoc_api[21])(NULL, NULL);
+        qatomic_set(&rdoc_state, 0);
+        LRLOG_INFO("[xemu] RenderDoc: one guest frame captured (%s)\n",
+                   ok ? "ok" : "failed");
+    }
+}
+
+static void lr_notify(const char *text, int ms)
+{
+    struct retro_message_ext msg = {
+        .msg = text,
+        .duration = ms,
+        .priority = 2,
+        .level = RETRO_LOG_INFO,
+        .target = RETRO_MESSAGE_TARGET_ALL,
+        .type = RETRO_MESSAGE_TYPE_NOTIFICATION,
+        .progress = -1,
+    };
+    unsigned msg_version = 0;
+    if (environ_cb(RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION, &msg_version) &&
+        msg_version >= 1) {
+        environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE_EXT, &msg);
+    } else {
+        struct retro_message old = { text, (unsigned)(ms * 60 / 1000) };
+        environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &old);
+    }
 }
 
 /* A content refused at load: the reason as a notification and in the log */
@@ -3736,9 +4899,15 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
 
     LRLOG_INFO("[xemu] retro_load_game called\n");
 
-    /* QEMU starts once in a process: its machine, devices and threads are
-     * not taken down when content is closed (the core stays loaded, see
-     * retro_init), and starting them again crashed RetroArch (NNshi). The
+    /* retro_init again on a copy that was taken down: the frontend did not
+     * unload it, or it is pinned */
+    if (lr_core_spent) {
+        load_refused("xemu: restart RetroArch to load another game");
+        return false;
+    }
+
+    /* Without the core unloaded in between (RetroArch does unload it) the
+     * machine is still there, and QEMU starts once in a core's life. The
      * next content runs on the machine that is there (emu_thread_func). On
      * Vulkan that is: the renderer was taken off RetroArch's device when the
      * content was closed (vk_park_renderer) and is put on the new one in
@@ -3753,6 +4922,26 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
     }
 
     const char *content = (game && game->path) ? game->path : "";
+
+    /* A CHD (CD or DVD image of chdman) is an Xbox disc or nothing: Chihiro
+     * games are .bin netboot images, and the check below, which takes any
+     * image that is not an Xbox disc for one, would boot a CHD that does not
+     * read, or holds another system's disc, as a Chihiro game. libchdr reads
+     * a plain path; the VFS paths of Android (saf://) are not read yet. */
+    if (content[0] && chd_disc_path_is_chd(content)) {
+        ChdDiscFile *probe = chd_disc_file_open(content);
+        if (!probe) {
+            load_refused(strstr(content, "://")
+                ? "xemu: a CHD has to be on a plain path, not a saf:// or other URI"
+                : "xemu: cannot read this CHD (it has to be a CD or DVD image made by chdman, createdvd or createcd, with one data track)");
+            return false;
+        }
+        chd_disc_file_close(probe);
+        if (!xemu_media_is_xbox_disc(content)) {
+            load_refused("xemu: this CHD does not hold an Xbox disc image");
+            return false;
+        }
+    }
 
     /* The machine that is there is an Xbox or a Chihiro, and the next
      * content only gets its disc swapped: a Chihiro game after an Xbox one
@@ -3811,7 +5000,9 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
         char base_path[4096];
         snprintf(base_path, sizeof(base_path), "%s/xemu/", system_dir);
         extern void libretro_settings_set_base_path(const char *path);
+        extern void libretro_settings_set_cache_chihiro(bool chihiro);
         libretro_settings_set_base_path(base_path);
+        libretro_settings_set_cache_chihiro(chihiro);
         LRLOG_INFO("[xemu] Shader cache base path: %s\n", base_path);
     }
 
@@ -3894,6 +5085,28 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
         }
         fclose(f);
         LRLOG_INFO("[xemu] Found hdd: %s\n", opt_hdd_path);
+    }
+
+    /* Each game keeps its cache partitions (X, Y, Z) in an image of its own,
+     * named after the content, so other games never overwrite them (all
+     * games shared three 750 MB partitions in the common disk, and Ninja
+     * Gaiden Black kept losing its cache, NNshi). The common disk keeps the
+     * dashboard, the saves on E: and F:; the cache already in it is left
+     * there unused. Only with a qcow2 common disk (the bundled one is), and
+     * not for the dashboard (no content) nor a Chihiro (no hard disk). */
+    xemu_libretro_hdd_cache_path[0] = 0;
+    if (content[0] && !chihiro && system_dir[0] &&
+        g_str_has_suffix(opt_hdd_path, ".qcow2")) {
+        g_autofree char *base = g_path_get_basename(content);
+        char *dot = strrchr(base, '.');
+        if (dot && dot != base) {
+            *dot = 0;
+        }
+        g_autofree char *dir = g_strdup_printf("%s/xemu/cache", system_dir);
+        g_mkdir_with_parents(dir, 0755);
+        snprintf(xemu_libretro_hdd_cache_path, sizeof(xemu_libretro_hdd_cache_path),
+                 "%s/%s.qcow2", dir, base);
+        LRLOG_INFO("[xemu] Game cache (X, Y, Z): %s\n", xemu_libretro_hdd_cache_path);
     }
 
     /* Query the frontend's preferred HW render context */
@@ -4051,14 +5264,121 @@ RETRO_API bool retro_load_game_special(unsigned type,
     return false;
 }
 
+/* Profiler (F10)'s file: "<commit> <game>.txt" in system/xemu, overwritten
+ * by the next run of the same game and build, with what the run was made
+ * with in front, so whoever sends it needs to say nothing else (NNshi) */
+static char *prof_file(char **header)
+{
+    *header = NULL;
+    if (!system_dir[0]) {
+        return NULL;
+    }
+    g_autofree char *base = g_path_get_basename(opt_dvd_path[0] ? opt_dvd_path : "no content");
+    char *dot = strrchr(base, '.');
+    if (dot && dot != base) {
+        *dot = '\0';
+    }
+    /* characters a Windows file name cannot have */
+    for (char *c = base; *c; c++) {
+        if (strchr("<>:\"/\\|?*", *c) || (unsigned char)*c < 32) {
+            *c = '_';
+        }
+    }
+    const char *commit = xemu_commit[0] ? xemu_commit : "unknown";
+    g_autofree char *name = g_strdup_printf("%.7s %s.txt", commit, base);
+    g_autofree char *dir = g_build_filename(system_dir, "xemu", NULL);
+    g_mkdir_with_parents(dir, 0755);
+
+    /* averages over the run: the game's frames per second, the rate its
+     * render time allows (MSPF as a frame rate) and the GPU thread's idle */
+    const int64_t flips = __atomic_load_n(&osd_run_flips, __ATOMIC_RELAXED);
+    const int64_t render = __atomic_load_n(&osd_run_render_us, __ATOMIC_RELAXED);
+    const int64_t span = __atomic_load_n(&osd_run_last_ns, __ATOMIC_RELAXED) -
+                         __atomic_load_n(&osd_run_start_ns, __ATOMIC_RELAXED);
+    const unsigned int idle100 =
+        __atomic_load_n(&xemu_libretro_osd_idle100, __ATOMIC_RELAXED);
+    const char *fast = opt_vk_auto ? "auto" :
+                       opt_vk_gpl && opt_vk_dynamic ? "all" :
+                       opt_vk_gpl ? "no dynamic states" :
+                       opt_vk_dynamic ? "no pipeline libraries" : "none";
+    *header = g_strdup_printf(
+        "# core %s, commit %s\n"
+        "# game %s, title ID %08X\n"
+        "# renderer %s, internal resolution %dx, Vulkan fast paths %s, "
+        "anisotropic %ux, half-pixel offset %s, native 2D sampling %s\n"
+        "# CPU boost %s, hardware FPU %s, memory %d MB, APU DSP %s, DSP JIT %s\n"
+        "# run: %.1f s, average FPS %.2f, GPU (MSPF as a frame rate) %.2f, NV2A idle %u.%u%%, "
+        "draws per frame %" PRId64 "\n"
+        "# profiler: vCPU %s, PFIFO waits %s, renderer counters %s, missed render targets %s, "
+        "surface downloads and uploads %s, frame pacing %s, game cache disk %s\n",
+        xemu_version, commit, base, (unsigned)qatomic_read(&guest_title_id),
+        use_vulkan ? "Vulkan" : "OpenGL", opt_surface_scale, fast,
+        qatomic_read(&xemu_min_anisotropy),
+        qatomic_read(&xemu_libretro_half_pixel) ? "on" : "off",
+        qatomic_read(&xemu_libretro_native_2d) ? "on" : "off",
+        opt_cpu_boost ? "on" : "off", opt_hard_fpu ? "on" : "off",
+        opt_memory_mb, opt_use_dsp ? "on" : "off", opt_dsp_jit ? "on" : "off",
+        span > 0 ? span / 1e9 : 0.0,
+        span > 0 && flips > 1 ? (flips - 1) * 1e9 / span : 0.0,
+        render > 0 ? flips * 1e6 / render : 0.0,
+        idle100 / 100, idle100 % 100 / 10,
+        flips > 0 ? (__atomic_load_n(&osd_run_draws, __ATOMIC_RELAXED) +
+                     flips / 2) / flips : (int64_t)0,
+        opt_prof_vcpu ? "on" : "off",
+        qatomic_read(&xemu_lr_prof_pfifo_on) ? "on" : "off",
+        opt_prof_counters ? "on" : "off",
+        qatomic_read(&nv2a_prof_s2t_on) ? "on" : "off",
+        qatomic_read(&nv2a_prof_surf_on) ? "on" : "off",
+        opt_prof_pacing ? "on" : "off",
+        opt_prof_hdd ? "on" : "off");
+    return g_build_filename(dir, name, NULL);
+}
+
+/* The profiler went off (or the game closes): the vCPU's and GPU thread's
+ * shares to the log, and the file with whatever the Profiler options asked
+ * for. With none of them on, the overlay was all that was wanted: no file
+ * (NNshi). */
+static void prof_end(void)
+{
+    const bool file = opt_prof_vcpu || opt_prof_pacing || opt_prof_counters ||
+                      opt_prof_hdd ||
+                      qatomic_read(&xemu_lr_prof_pfifo_on) ||
+                      qatomic_read(&nv2a_prof_s2t_on) ||
+                      qatomic_read(&nv2a_prof_surf_on);
+    g_autofree char *header = NULL;
+    g_autofree char *path = file ? prof_file(&header) : NULL;
+    prof_running = false;
+    xemu_lr_prof_stop(prof_log, path, header);
+    nv2a_totals_dump(path);
+    qatomic_set(&nv2a_prof_signed_on, false);
+    pace_dump(path);
+    hdd_stats_dump(path);
+    __atomic_store_n(&pace_on, false, __ATOMIC_RELAXED);
+}
+
+#ifndef __ANDROID__
+/* On a thread of its own: destroying a context makes none current, and the
+ * frontend's stays current on the frontend's thread */
+static void *gl_contexts_end_fn(void *opaque)
+{
+    extern void pgraph_gl_libretro_destroy_contexts(void);
+    pgraph_gl_libretro_destroy_contexts();
+    return NULL;
+}
+#endif
+
+/* Frame Output: Software: its context and frame, once the renderer has
+ * stopped and before the renderer's own contexts, which it shares with, go */
+static void sw_output_end(void);
+
 RETRO_API void retro_unload_game(void)
 {
     LRLOG_INFO("[xemu] retro_unload_game\n");
+    /* a state never loaded does not carry over to the next content */
+    drop_pending_state();
 
     if (prof_running) {
-        g_autofree char *dir = system_dir[0] ? g_strdup_printf("%s/xemu", system_dir) : NULL;
-        prof_running = false;
-        xemu_lr_prof_stop(prof_log, dir);
+        prof_end();
     }
 
     if (emu_thread_running) {
@@ -4066,11 +5386,25 @@ RETRO_API void retro_unload_game(void)
          * frontend destroys the device after this */
         if (use_vulkan) {
             vk_park_renderer();
+        } else if (!nv2a_libretro_switch_renderer(CONFIG_DISPLAY_RENDERER_NULL)) {
+            LRLOG_ERROR("[xemu] OpenGL: the renderer did not end\n");
         }
         emu_thread_running = false;
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_SIGNAL);
         qemu_thread_join(&emu_thread);
         LRLOG_INFO("[xemu] Emulation thread joined\n");
+        sw_output_end();
+#ifndef __ANDROID__
+        /* the GL contexts go while the frontend's display is still open. The
+         * GL renderer makes its two at the start with Vulkan as well */
+        {
+            QemuThread thread;
+            qemu_thread_create(&thread, "xemu-gl-end", gl_contexts_end_fn,
+                               NULL, QEMU_THREAD_JOINABLE);
+            qemu_thread_join(&thread);
+        }
+#endif
+        xd_stats_report();
     }
     qatomic_set(&last_run_us, 0);
     qatomic_set(&frontend_paused, false);
@@ -4183,6 +5517,9 @@ static GloContext *sw_ctx;
 /* The frame handed to the frontend, XRGB8888, top row first */
 static uint32_t *sw_frame;
 static size_t sw_frame_px;
+/* Of sw_ctx: the read-back's objects, and the size of what is in each */
+static GLuint sw_fbo, sw_pbo[2];
+static int sw_pbo_w[2], sw_pbo_h[2], sw_pbo_cur;
 
 static const void *sw_black_frame(void)
 {
@@ -4200,8 +5537,9 @@ static const void *sw_black_frame(void)
  * read-back to take (the first run, or after a change of size). */
 static bool sw_read_frame(GLuint tex, int *out_w, int *out_h)
 {
-    static GLuint fbo, pbo[2];
-    static int pbo_w[2], pbo_h[2], cur;
+    GLuint *const pbo = sw_pbo;
+    int *const pbo_w = sw_pbo_w, *const pbo_h = sw_pbo_h;
+    const int cur = sw_pbo_cur;
     GLint w = 0, h = 0;
     bool got = false;
 
@@ -4213,14 +5551,14 @@ static bool sw_read_frame(GLuint tex, int *out_w, int *out_h)
         (unsigned)h > declared_max_height) {
         return false;
     }
-    if (!fbo) {
-        glGenFramebuffers(1, &fbo);
+    if (!sw_fbo) {
+        glGenFramebuffers(1, &sw_fbo);
         glGenBuffers(2, pbo);
     }
 
     GLint prev_fbo = 0;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_fbo);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, sw_fbo);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                            GL_TEXTURE_2D, tex, 0);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
@@ -4261,7 +5599,7 @@ static bool sw_read_frame(GLuint tex, int *out_w, int *out_h)
         }
     }
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    cur = prev;
+    sw_pbo_cur = prev;
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                            GL_TEXTURE_2D, 0, 0);
@@ -4269,9 +5607,45 @@ static bool sw_read_frame(GLuint tex, int *out_w, int *out_h)
     return got;
 }
 
+static void sw_output_end(void)
+{
+    if (sw_ctx) {
+        libretro_gl_enter(sw_ctx);
+        if (sw_fbo) {
+            glDeleteFramebuffers(1, &sw_fbo);
+            glDeleteBuffers(2, sw_pbo);
+            sw_fbo = 0;
+        }
+        libretro_gl_leave();
+        glo_context_destroy(sw_ctx);
+        sw_ctx = NULL;
+    }
+    memset(sw_pbo_w, 0, sizeof(sw_pbo_w));
+    memset(sw_pbo_h, 0, sizeof(sw_pbo_h));
+    sw_pbo_cur = 0;
+    g_free(sw_frame);
+    sw_frame = NULL;
+    sw_frame_px = 0;
+}
+
+/* the HDD write guard (below, at the savestates) */
+static bool hdd_save_refused;
+static void hdd_guard_notify(const char *what);
+
 RETRO_API void retro_run(void)
 {
+    static unsigned mem_patch_runs;
+    if (mem_patches && mem_patches->len && ++mem_patch_runs % 30 == 0 &&
+        qemu_get_cpu(0)) {
+        async_run_on_cpu(qemu_get_cpu(0), mem_patch_on_cpu, RUN_ON_CPU_NULL);
+    }
+    if (hdd_save_refused) {
+        hdd_save_refused = false;
+        hdd_guard_notify("saved");
+    }
     static int run_count = 0;
+    pace_cur_entry = g_get_monotonic_time();
+    pace_cur_vwait = pace_cur_sync = 0;
     /* Where the time of a run goes, over the last 300 runs: the whole run
      * from the previous one's start, the wait for the renderer to draw the
      * display, and the frontend's video and audio callbacks. For telling a
@@ -4329,7 +5703,8 @@ RETRO_API void retro_run(void)
             next_frame_us = 0;
         }
     }
-    /* the 300-run lines only while Performance Overlay is on (NNshi): a frame
+    lr_state_frame();
+    /* the 300-run lines only while Profiler (F10) is on (NNshi): a frame
      * presentation benchmark switched with it */
     const bool frame_log = __atomic_load_n(&opt_internal_fps, __ATOMIC_RELAXED);
     if (run_count <= 5 || (frame_log && (run_count % 300) == 0)) {
@@ -4416,11 +5791,22 @@ RETRO_API void retro_run(void)
         input_poll_cb();
     }
 
-    /* F10 turns the Performance Overlay on or off (NNshi) */
+    /* F10 turns Profiler (F10) on or off (NNshi); Shift+F10 captures one
+     * guest frame in RenderDoc (xemu_lr_renderdoc_flip) */
     if (input_state_cb) {
         static bool f10_down;
         const bool down = input_state_cb(0, RETRO_DEVICE_KEYBOARD, 0, RETROK_F10) != 0;
-        if (down && !f10_down) {
+        const bool shift =
+            input_state_cb(0, RETRO_DEVICE_KEYBOARD, 0, RETROK_LSHIFT) ||
+            input_state_cb(0, RETRO_DEVICE_KEYBOARD, 0, RETROK_RSHIFT);
+        if (down && !f10_down && shift) {
+            if (!rdoc_lookup()) {
+                lr_notify("RenderDoc capture: RenderDoc is not attached", 3000);
+            } else if (qatomic_read(&rdoc_state) == 0) {
+                qatomic_set(&rdoc_state, 1);
+                lr_notify("RenderDoc: capturing the next guest frame", 2000);
+            }
+        } else if (down && !f10_down) {
             __atomic_store_n(&opt_internal_fps,
                              !__atomic_load_n(&opt_internal_fps, __ATOMIC_RELAXED),
                              __ATOMIC_RELAXED);
@@ -4434,11 +5820,17 @@ RETRO_API void retro_run(void)
         const bool on = __atomic_load_n(&opt_internal_fps, __ATOMIC_RELAXED);
         if (on && !prof_running) {
             prof_running = true;
+            qatomic_set(&xemu_lr_prof_vcpu_on, opt_prof_vcpu);
             xemu_lr_prof_start();
+            nv2a_totals_reset();
+            qatomic_set(&nv2a_prof_signed_on, opt_prof_counters);
+            hdd_stats_start();
+            __atomic_store_n(&pace_on, opt_prof_pacing, __ATOMIC_RELAXED);
+            if (opt_prof_pacing) {
+                pace_reset();
+            }
         } else if (!on && prof_running) {
-            g_autofree char *dir = system_dir[0] ? g_strdup_printf("%s/xemu", system_dir) : NULL;
-            prof_running = false;
-            xemu_lr_prof_stop(prof_log, dir);
+            prof_end();
         }
     }
 
@@ -4507,8 +5899,11 @@ RETRO_API void retro_run(void)
         return;
     }
 
+    load_pending_state();
+
     update_aspect();
     update_overscan_crop();
+    update_fog_carry();
 
     /* ---- Software frame output (OpenGL renderer) ---- */
     if (frame_software) {
@@ -4637,19 +6032,62 @@ RETRO_API void retro_run(void)
 
             xemu_libretro_vk.frame_index = index;
             if (!vk_renderer_parked) {
+                const int64_t pace_w0 = g_get_monotonic_time();
                 wait_for_vblank_handled();
                 st_t = g_get_monotonic_time();
+                pace_cur_vwait = st_t - pace_w0;
                 nv2a_get_framebuffer_surface();
                 nv2a_release_framebuffer_surface();
                 st_t = g_get_monotonic_time() - st_t;
+                pace_cur_sync = st_t;
                 st_sync_sum += st_t;
                 st_sync_max = MAX(st_sync_max, st_t);
             }
 
-            if (!vk_renderer_parked &&
+            const bool got = !vk_renderer_parked &&
                 nv2a_vk_libretro_get_frame(index, &image, &view, &format,
-                                           &frame_w, &frame_h, &count) &&
-                count != last_count) {
+                                           &frame_w, &frame_h, &count);
+            /* A steady hand-over: a new frame goes to the frontend at the
+             * same point of every run, the running average of the runs
+             * that waited for the guest (capped at 8 ms). Normally the
+             * run waits ~1.3 ms for the game to take the vblank and ~3 ms
+             * for the renderer; when the vCPU was idle it takes the
+             * vblank at once and the frame is ready ~3.5 ms sooner. Handed
+             * over then, it came 13 ms after the previous one and the next
+             * 20 ms after it (Burnout 3 with Skip TLB, NNshi's traces).
+             * Only waits, never makes a frame later than the average. */
+            if (got && count != last_count) {
+                static int64_t ho_avg;
+                const int64_t el = g_get_monotonic_time() - pace_cur_entry;
+                if (pace_cur_vwait > 0 && el < 20000) {
+                    ho_avg = ho_avg ? (ho_avg * 15 + el) / 16 : el;
+                }
+                const int64_t target = MIN(ho_avg, 8000);
+                if (el < target - 200) {
+                    const int64_t until = pace_cur_entry + target;
+                    int64_t now = g_get_monotonic_time();
+                    /* sleep most of it, spin the last 1.5 ms (Windows
+                     * sleeps in 1 ms+ steps) */
+                    if (until - now > 1500) {
+                        g_usleep(until - now - 1500);
+                    }
+                    while ((now = g_get_monotonic_time()) < until) {
+                    }
+                }
+            }
+            /* new guest frames this host frame: the display image is
+             * redrawn on every run (count), so count only the runs whose
+             * shown surface changed; a 30 fps game shows half its host
+             * frames as 0 (NNshi, Half-Life 2) */
+            static uint64_t pace_last_guest;
+            const uint64_t guest_now = nv2a_vk_libretro_guest_frames();
+            if (prof_running) {
+                pace_host(g_get_monotonic_time(),
+                          guest_now > pace_last_guest ?
+                          guest_now - pace_last_guest : 0);
+            }
+            pace_last_guest = guest_now;
+            if (got && count != last_count) {
                 last_count = count;
                 last_w = (unsigned)frame_w;
                 last_h = (unsigned)frame_h;
@@ -4668,6 +6106,10 @@ RETRO_API void retro_run(void)
                 };
                 vulkan_if->set_image(vulkan_if->handle, &retro_vk_image, 0,
                                      NULL, VK_QUEUE_FAMILY_IGNORED);
+                pgraph_vk_crumbs_note("frame %llu (image %d, %dx%d) handed "
+                                      "to RetroArch",
+                                      (unsigned long long)count, index,
+                                      frame_w, frame_h);
                 st_new_frames++;
                 st_t = g_get_monotonic_time();
                 video_cb(RETRO_HW_FRAME_BUFFER_VALID, last_w, last_h, 0);
@@ -4801,6 +6243,10 @@ static bool snapshot_dispatch(int request_type, void *buf, size_t len, int timeo
     snapshot_buf = buf;
     snapshot_len = len;
     snapshot_request = request_type;
+    /* With the frontend paused the machine is stopped and the emulation
+     * thread sleeps in main_loop_wait(): woken, it takes the request at once
+     * instead of after the dispatch timed out (NNshi). */
+    qemu_notify_event();
 
     /* Wait for the emu thread to process it */
     if (qemu_sem_timedwait(&snapshot_done_sem, timeout_ms) != 0) {
@@ -4827,10 +6273,52 @@ RETRO_API size_t retro_serialize_size(void)
     return size;
 }
 
+/* A savestate is neither saved nor loaded within a second (of the
+ * machine's time, which stands still while it is paused) of the game's
+ * last write to the HDD (hw/ide/core.c): the HDD is not in the state, and
+ * one taken in the middle of a write sequence (a game writing its cache)
+ * puts the guest's view of the disk out of step with the disk (NNshi).
+ * Reads don't matter: they change nothing on the disk, and pending ones
+ * complete before the state is taken. */
+#define HDD_WRITE_GUARD_US 1000000
+extern int64_t xemu_hdd_last_write_us;
+
+static bool hdd_recently_written(void)
+{
+    const int64_t last = qatomic_read(&xemu_hdd_last_write_us);
+    return last &&
+           qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) - last < HDD_WRITE_GUARD_US;
+}
+
+/* The refusal's notification. A save is told about only at the next
+ * retro_run: RetroArch's Load State first saves a state of its own (for Undo
+ * Load State), and that refusal is not the user's (NNshi saw both messages).
+ * At most one every 3 s, as rewind saves every frame. */
+
+static void hdd_guard_notify(const char *what)
+{
+    static int64_t last_us;
+    const int64_t now = g_get_monotonic_time();
+    if (last_us && now - last_us < 3000000) {
+        return;
+    }
+    last_us = now;
+    char text[128];
+    snprintf(text, sizeof(text),
+             "State not %s: the game wrote to the hard disk less than "
+             "a second ago", what);
+    lr_notify(text, 3000);
+    LRLOG_INFO("[xemu] %s\n", text);
+}
+
 RETRO_API bool retro_serialize(void *data, size_t size)
 {
     if (!emu_initialized || !data)
         return false;
+    if (hdd_recently_written()) {
+        hdd_save_refused = true;
+        return false;
+    }
     if (!snapshot_dispatch(SNAPSHOT_SAVE, data, size, 30000)) {
         LRLOG_INFO("[xemu] retro_serialize: save failed\n");
         return false;
@@ -4838,10 +6326,56 @@ RETRO_API bool retro_serialize(void *data, size_t size)
     return true;
 }
 
+/* A state loaded before the machine is up - RetroArch's "Load State" next
+ * to "Run" calls retro_unserialize right after retro_load_game - is kept and
+ * loaded by the first retro_run that finds the machine and its renderer
+ * ready; refused, the game just started from the beginning (NNshi). */
+static void *pending_state;
+static size_t pending_state_len;
+
+static void drop_pending_state(void)
+{
+    g_free(pending_state);
+    pending_state = NULL;
+    pending_state_len = 0;
+}
+
+static void load_pending_state(void)
+{
+    void *data = pending_state;
+    size_t len = pending_state_len;
+    if (!data) {
+        return;
+    }
+    pending_state = NULL;
+    pending_state_len = 0;
+    if (!snapshot_dispatch(SNAPSHOT_LOAD, data, len, 30000)) {
+        LRLOG_INFO("[xemu] retro_unserialize: the state given before the "
+                   "start did not load\n");
+    } else {
+        LRLOG_INFO("[xemu] retro_unserialize: the state given before the "
+                   "start is loaded\n");
+    }
+    g_free(data);
+}
+
 RETRO_API bool retro_unserialize(const void *data, size_t size)
 {
-    if (!emu_initialized || !data)
+    if (!data)
         return false;
+    if (!emu_initialized || !context_ready) {
+        g_free(pending_state);
+        pending_state = g_memdup2(data, size);
+        pending_state_len = size;
+        LRLOG_INFO("[xemu] retro_unserialize: kept until the machine is up\n");
+        return true;
+    }
+    if (hdd_recently_written()) {
+        hdd_save_refused = false;
+        hdd_guard_notify("loaded");
+        snapshot_dispatch(SNAPSHOT_LOAD_REFUSED, NULL, 0, 5000);
+        return false;
+    }
     if (!snapshot_dispatch(SNAPSHOT_LOAD, (void *)data, size, 30000)) {
         LRLOG_INFO("[xemu] retro_unserialize: load failed\n");
         return false;

@@ -33,6 +33,7 @@
 #include "tb-hash.h"
 #include "tb-context.h"
 #include "tb-internal.h"
+#include "xd-glue.h"
 #include "internal-common.h"
 #include "qemu/cpu-boost.h"
 #ifdef CONFIG_USER_ONLY
@@ -198,7 +199,48 @@ struct PageDesc {
     QemuSpin lock;
     /* list of TBs intersecting this ram page */
     uintptr_t first_tb;
+#ifdef XBOX
+    /* the 64-byte lines the page's blocks lie in, a bit each: never too
+     * few (a block that goes leaves its bits until the page is empty) */
+    uint64_t code_lines;
+    /* writes beside the blocks that took them all: since when (us), how
+     * many, and how many a second when the page became precise */
+    int64_t whole_since;
+    uint32_t whole, whole_rate;
+    /* writes of a precise page that took none, since when (us) */
+    uint32_t beside;
+    int64_t beside_since;
+    /* only the blocks a write overlaps go; and: that cost more once */
+    bool precise, dear;
+#endif
 };
+
+#ifdef XBOX
+/* A write into a page of code takes all of the page's blocks, so that the
+ * page is writable at full speed again: right for most pages, which are
+ * written many times once their code has run (Half-Life 2, NFS). A page
+ * that holds code and data the game uses in turns (KOTOR's matrix code)
+ * has its blocks thrown away and translated again hundreds or thousands of
+ * times a second, though. A page that lost them PAGE_WHOLE_MAX times within
+ * PAGE_WHOLE_US to writes beside them is precise: only the blocks a write
+ * overlaps go, as in upstream, and its writes stay on the slow path. With
+ * more than PAGE_BESIDE_COST of those for each time the blocks went before,
+ * that is the dearer way: the page goes back, and has to lose its blocks
+ * within PAGE_WHOLE_DEAR_US to be precise again. */
+#define PAGE_WHOLE_MAX     64
+#define PAGE_WHOLE_US      250000
+#define PAGE_WHOLE_DEAR_US 16000
+#define PAGE_BESIDE_CHECK  4096
+#define PAGE_BESIDE_COST   128
+
+/* The lines (64ths of a page) from byte first to byte last of a page */
+static inline uint64_t page_lines(unsigned int first, unsigned int last)
+{
+    first >>= TARGET_PAGE_BITS - 6;
+    last >>= TARGET_PAGE_BITS - 6;
+    return MAKE_64BIT_MASK(first, last - first + 1);
+}
+#endif
 
 void page_table_config_init(void)
 {
@@ -679,6 +721,10 @@ static void tb_remove_all_1(int level, void **lp)
         for (i = 0; i < V_L2_SIZE; ++i) {
             page_lock(&pd[i]);
             pd[i].first_tb = (uintptr_t)NULL;
+#ifdef XBOX
+            pd[i].precise = pd[i].dear = false;
+            pd[i].whole = 0;
+#endif
             page_unlock(&pd[i]);
         }
     } else {
@@ -712,6 +758,23 @@ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
     tb->page_next[n] = p->first_tb;
     page_already_protected = p->first_tb != 0;
     p->first_tb = (uintptr_t)tb | n;
+#ifdef XBOX
+    {
+        unsigned int first = tb_page_addr0(tb) & ~TARGET_PAGE_MASK;
+        unsigned int last = first + MAX(tb->size, 1) - 1;
+
+        if (n) {
+            first = 0;
+            last &= ~TARGET_PAGE_MASK;
+        } else {
+            last = MIN(last, TARGET_PAGE_SIZE - 1);
+        }
+        if (!page_already_protected) {
+            p->code_lines = 0;
+        }
+        p->code_lines |= page_lines(first, last);
+    }
+#endif
 
     /*
      * If some code is already present, then the pages are already
@@ -788,6 +851,12 @@ void tb_flush__exclusive_or_serial(void)
     CPU_FOREACH(cpu) {
         tcg_flush_jmp_cache(cpu);
     }
+#if XD_AVAILABLE
+    if (xd_active) {
+        /* (which may keep the computed jumps' table, when no page moved) */
+        xd_ret_cache_purge();
+    }
+#endif
 
     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
     qht_reset_size(&tb_ctx.inv_htable, CODE_GEN_HTABLE_SIZE);
@@ -880,6 +949,11 @@ void tb_reset_jump(TranslationBlock *tb, int n)
 {
     uintptr_t addr = (uintptr_t)(tb->tc.ptr + tb->jmp_reset_offset[n]);
     tb_set_jmp_target(tb, n, addr);
+#if XD_AVAILABLE
+    if (tb->xd_entry) {
+        xd_chain(tb, n, NULL);
+    }
+#endif
 }
 
 /* remove any jumps to the TB */
@@ -933,7 +1007,16 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
  * In !user-mode, if @rm_from_page_list is set, call with the TB's pages'
  * locks held.
  */
-static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
+#if XD_AVAILABLE
+/* What invalidates blocks, for the profile (xd_inval_note): 0 anything
+ * else, 1 a write that is not the CPU's (DMA, a device), 2 a store of the
+ * CPU's, 3 the direct core giving a block back, 4-8 a store of the CPU's
+ * by where it came from (xd_code_store) */
+static __thread int xd_inval_src;
+#endif
+
+static void do_tb_phys_invalidate_impl(TranslationBlock *tb,
+                                      bool rm_from_page_list, bool reusable)
 {
     uint32_t h;
     tb_page_addr_t phys_pc;
@@ -946,6 +1029,21 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
     qemu_spin_lock(&tb->jmp_lock);
     qatomic_set(&tb->cflags, tb->cflags | CF_INVALID);
     qemu_spin_unlock(&tb->jmp_lock);
+#if XD_AVAILABLE
+    if (xd_active) {
+        xd_inval_note(xd_inval_src, (uint32_t)(tb_page_addr0(tb) >> 12),
+                      tb->xd_entry != 0);
+    }
+    if (tb->xd_entry) {
+        xd_ret_cache_forget(tb);
+    } else if (xd_active) {
+        /* The computed cache's TCG half borrows raw code pointers, without
+         * a per-hit CF_INVALID check. A PC-relative TB may have several
+         * virtual aliases, so retire its generation rather than guessing
+         * one virtual key. Keep Direct owners' exact-entry retirement above. */
+        xd_tcg_cache_forget(tb);
+    }
+#endif
 
     /* remove the TB from the hash list */
     phys_pc = tb_page_addr0(tb);
@@ -955,8 +1053,18 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
         return;
     }
 
-    qht_insert(&tb_ctx.inv_htable, tb, h, &existing);
-    g_assert(existing == NULL);
+    if (reusable) {
+        /* With Direct x86 the same code can have two invalid blocks of the
+         * same key and hash (a direct one and the recompiler's after it was
+         * given back): the first stays the one reused, this one is not kept
+         * (Burnout 3, PGR2 aborted here, NNshi) */
+        qht_insert(&tb_ctx.inv_htable, tb, h, &existing);
+#if XD_AVAILABLE
+        g_assert(existing == NULL || xd_active);
+#else
+        g_assert(existing == NULL);
+#endif
+    }
 
     /* remove the TB from the page list */
     if (rm_from_page_list) {
@@ -975,6 +1083,11 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
 
     qatomic_set(&tb_ctx.tb_phys_invalidate_count,
                 tb_ctx.tb_phys_invalidate_count + 1);
+}
+
+static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
+{
+    do_tb_phys_invalidate_impl(tb, rm_from_page_list, true);
 }
 
 static void tb_phys_invalidate__locked(TranslationBlock *tb)
@@ -997,6 +1110,26 @@ void tb_phys_invalidate(TranslationBlock *tb, tb_page_addr_t page_addr)
     } else {
         do_tb_phys_invalidate(tb, false);
     }
+}
+
+/* The direct core gives a block back to the recompiler (accel/tcg/xd-glue.c):
+ * the block must be translated again, not found again by its code's hash
+ * among the invalidated ones. */
+void tb_phys_invalidate_recompile(TranslationBlock *tb)
+{
+#if XD_AVAILABLE
+    xd_inval_src = 3;
+#endif
+    if (tb_page_addr0(tb) != -1) {
+        tb_lock_pages(tb);
+        do_tb_phys_invalidate_impl(tb, true, false);
+        tb_unlock_pages(tb);
+    } else {
+        do_tb_phys_invalidate_impl(tb, false, false);
+    }
+#if XD_AVAILABLE
+    xd_inval_src = 0;
+#endif
 }
 
 /*
@@ -1138,6 +1271,10 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
     PageForEachNext n;
     bool current_tb_modified = false;
     TranslationBlock *current_tb = NULL;
+#ifdef XBOX
+    bool precise = p->precise;
+    bool overlaps = false;
+#endif
 
     /* Range may not cross a page. */
     tcg_debug_assert(((start ^ last) & TARGET_PAGE_MASK) == 0);
@@ -1151,7 +1288,6 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
      * XXX: see if in some cases it could be faster to invalidate all the code
      */
     PAGE_FOR_EACH_TB(start, last, p, tb, n) {
-#ifndef XBOX
         tb_page_addr_t tb_start, tb_last;
 
         /* NOTE: this is subtle as a TB may span two physical pages */
@@ -1163,9 +1299,11 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
             tb_start = tb_page_addr1(tb);
             tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
         }
-        if (!(tb_last < start || tb_start > last)) {
+#ifdef XBOX
+        overlaps |= !(tb_last < start || tb_start > last);
+        if (!precise || !(tb_last < start || tb_start > last)) {
 #else
-        {
+        if (!(tb_last < start || tb_start > last)) {
 #endif
             if (unlikely(current_tb == tb) &&
                 (tb_cflags(current_tb) & CF_COUNT_MASK) != 1) {
@@ -1183,12 +1321,38 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
         }
     }
 
+#ifdef XBOX
+    if (!precise && !overlaps) {
+        int64_t now = g_get_monotonic_time();
+
+        if (now - p->whole_since >
+            (p->dear ? PAGE_WHOLE_DEAR_US : PAGE_WHOLE_US)) {
+            p->whole_since = now;
+            p->whole = 0;
+        }
+        if (++p->whole >= PAGE_WHOLE_MAX) {
+            p->whole_rate = p->whole * 1000000ull /
+                            MAX(now - p->whole_since, 1);
+            p->precise = true;
+            p->beside = 0;
+            p->beside_since = now;
+#if XD_AVAILABLE
+            xd_pages_precise++;
+#endif
+        }
+    }
+#endif
+
     /* if no code remaining, no need to continue to use slow writes */
     if (!p->first_tb) {
         tlb_unprotect_code(start);
     }
 
     if (unlikely(current_tb_modified)) {
+#if XD_AVAILABLE
+        /* the caller's reset of it is jumped over */
+        xd_inval_src = 0;
+#endif
         page_collection_unlock(pages);
         /* Force execution of one insn next time.  */
         cpu->cflags_next_tb = 1 | CF_NOIRQ | curr_cflags(cpu);
@@ -1209,6 +1373,9 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
     struct page_collection *pages;
     tb_page_addr_t index, index_last;
 
+#if XD_AVAILABLE
+    xd_inval_src = cpu ? 2 : 1;
+#endif
     pages = page_collection_lock(start, last);
 
     index_last = last >> TARGET_PAGE_BITS;
@@ -1227,6 +1394,9 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
                                               page_start, page_last, 0);
     }
     page_collection_unlock(pages);
+#if XD_AVAILABLE
+    xd_inval_src = 0;
+#endif
 }
 
 /*
@@ -1241,11 +1411,49 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
 
     if (p) {
         ram_addr_t last = start + len - 1;
-        struct page_collection *pages = page_collection_lock(start, last);
+        struct page_collection *pages;
 
+#ifdef XBOX
+        /* Beside every block of a precise page: nothing to look for. (No
+         * lock: only this thread makes blocks, and so adds lines.) */
+        if (p->precise &&
+            !(p->code_lines & page_lines(start & ~TARGET_PAGE_MASK,
+                                         last & ~TARGET_PAGE_MASK))) {
+#if XD_AVAILABLE
+            xd_stores_beside++;
+#endif
+            if (++p->beside >= PAGE_BESIDE_CHECK) {
+                int64_t now = g_get_monotonic_time();
+                uint64_t rate = PAGE_BESIDE_CHECK * 1000000ull /
+                                MAX(now - p->beside_since, 1);
+
+                if (rate > (uint64_t)p->whole_rate * PAGE_BESIDE_COST) {
+                    p->precise = false;
+                    p->dear = true;
+                    p->whole = 0;
+#if XD_AVAILABLE
+                    xd_pages_dear++;
+#endif
+                }
+                p->beside = 0;
+                p->beside_since = now;
+            }
+            return;
+        }
+#endif
+        pages = page_collection_lock(start, last);
+
+#if XD_AVAILABLE
+        /* the code that stored, for the profile (4 + where it came from) */
+        xd_inval_src = xd_active && xd_stats_on ?
+                       4 + xd_code_store((uint32_t)start, ra) : 2;
+#endif
         tb_invalidate_phys_page_range__locked(cpu, pages, p,
                                               start, last, ra);
         page_collection_unlock(pages);
+#if XD_AVAILABLE
+        xd_inval_src = 0;
+#endif
     }
 }
 

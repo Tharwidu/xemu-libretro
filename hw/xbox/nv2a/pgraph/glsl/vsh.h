@@ -87,6 +87,11 @@ typedef struct {
     bool is_fixed_function;
     FixedFunctionVshState fixed_function;
     ProgrammableVshState programmable;
+
+    /* Half-Pixel Offset, set only above 1x: 0 off,
+     * 1 a point with x and y on a half pixel moves, 3 the geometry shader
+     * decides (geom.c) */
+    uint8_t half_pixel_shift;
 } VshState;
 
 void pgraph_glsl_set_vsh_state(PGRAPHState *pg, VshState *state);
@@ -116,7 +121,8 @@ void pgraph_glsl_vsh_dynamic_ready(const VshState *state);
     DECL(S, pointSizeReg, float, 1)                          \
     DECL(S, specularPower, float, 1)                         \
     DECL(S, pointScale, float, 1)                            \
-    DECL(S, surfaceSize, vec2, 1)
+    DECL(S, surfaceSize, vec2, 1)                            \
+    DECL(S, vshCarryFog, vec4, 1)
 
 DECL_UNIFORM_TYPES(VshUniform, VSH_UNIFORM_DECL_X)
 

@@ -36,16 +36,32 @@ typedef struct {
      * geometry shader draws each segment as a rectangle. Lives in the
      * padding byte: the key keeps its size and every recorded seed. */
     bool wide_lines;
-    short tri_rot0;
+    int8_t tri_rot0;
+    /* Half-Pixel Offset for this draw: GEOM_HP_ON (above 1x), with
+     * GEOM_HP_ROT90 when the draw reads texture 0; 0 off. Takes the high
+     * byte of the old short tri_rot0 (always 0), so the key keeps its size
+     * and old seeds read as off. */
+    uint8_t half_pixel;
     short tri_rot1;
 } GeomState;
+
+#define GEOM_HP_ON    1
+#define GEOM_HP_ROT90 2 /* the rotation check, quarter turns straight */
 
 typedef struct GenGeomGlslOptions {
     bool vulkan;
     bool locations;
+    /* The device lacks shaderTessellationAndGeometryPointSize (Adreno's
+     * driver): the shader leaves gl_PointSize alone, so points that polygon
+     * mode POINT emits are one pixel. Off, the text is as before. */
+    bool no_point_size;
 } GenGeomGlslOptions;
 
 void pgraph_glsl_set_geom_state(PGRAPHState *pg, GeomState *geom);
+/* GeomState.half_pixel for the pending draw: the option and the render
+ * target's scale, which change without the geometry registers changing
+ * (shaders.c checks it) */
+int pgraph_glsl_geom_half_pixel(PGRAPHState *pg);
 
 bool pgraph_glsl_need_geom(const GeomState *state);
 

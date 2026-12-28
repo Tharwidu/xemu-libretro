@@ -27,4 +27,5 @@
  */
 extern int xemu_cpu_boost;
 
+
 #endif

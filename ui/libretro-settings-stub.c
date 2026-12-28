@@ -11,6 +11,8 @@
 #include <string.h>
 #include <assert.h>
 
+#include "block/chd-disc.h"
+#include "ui/libretro.h"
 #include "xemu-config.h"
 #include "xemu-settings.h"
 
@@ -37,6 +39,30 @@ void xemu_settings_set_path(const char *path)
 const char *xemu_settings_get_base_path(void)
 {
     return settings_base_path;
+}
+
+/* Shader caches by renderer and machine (NNshi): <base>opengl/ or
+ * <base>vulkan/, with chihiro/ inside for a Chihiro game. A session runs one
+ * renderer and one machine (switching either needs a restart), so a cache is
+ * never shared between them. */
+static bool settings_cache_chihiro;
+
+void libretro_settings_set_cache_chihiro(bool chihiro)
+{
+    settings_cache_chihiro = chihiro;
+}
+
+const char *xemu_settings_get_cache_path(bool vulkan)
+{
+    static char path[2][4200];
+    char *p = path[vulkan ? 1 : 0];
+    snprintf(p, sizeof(path[0]), "%s%s/%s", settings_base_path,
+             vulkan ? "vulkan" : "opengl",
+             settings_cache_chihiro ? "chihiro/" : "");
+    if (settings_base_path[0]) {
+        g_mkdir_with_parents(p, 0755);
+    }
+    return p;
 }
 
 const char *xemu_settings_get_path(void)
@@ -94,12 +120,53 @@ void xemu_settings_reset_keyboard_mapping(void)
  * decides them: an Xbox disc (XISO, or a Redump image's game partition)
  * boots an Xbox, any other image a Chihiro. In the core the image is the
  * loaded content (sys.files.dvd_path). */
+/* ui/libretro.c: the frontend's VFS, if it has one - a saf:// or content://
+ * path (Android's Play Store RetroArch) can only be read through it */
+extern struct retro_vfs_interface *xemu_libretro_vfs;
+
 bool xemu_media_is_xbox_disc(const char *path)
 {
     static const char magic[] = "MICROSOFT*XBOX*MEDIA";
     static const long partitions[] = { 0, 0x18300000 };
     if (!path || !path[0] || g_file_test(path, G_FILE_TEST_IS_DIR)) {
         return false;
+    }
+    /* A CHD holds the image compressed: its sectors are read through libchdr
+     * (block/chd-disc.c), the same places in them. This runs before the block
+     * layer is up. */
+    if (chd_disc_path_is_chd(path)) {
+        ChdDiscFile *chd = chd_disc_file_open(path);
+        bool disc = false;
+        for (int i = 0; chd && i < 2 && !disc; i++) {
+            char buf[sizeof(magic) - 1];
+            disc = chd_disc_file_read(chd, partitions[i] + 0x10000, buf,
+                                      sizeof(buf)) &&
+                   memcmp(buf, magic, sizeof(buf)) == 0;
+        }
+        chd_disc_file_close(chd);
+        return disc;
+    }
+    /* Through the VFS: fopen cannot open such a path, and the image was
+     * taken for a Chihiro game, which hung at the Xbox logo */
+    if (strstr(path, "://")) {
+        struct retro_vfs_file_handle *h = xemu_libretro_vfs
+            ? xemu_libretro_vfs->open(path, RETRO_VFS_FILE_ACCESS_READ,
+                                      RETRO_VFS_FILE_ACCESS_HINT_NONE)
+            : NULL;
+        bool disc = false;
+        for (int i = 0; h && i < 2 && !disc; i++) {
+            char buf[sizeof(magic) - 1];
+            /* RetroArch's seek returns 0 rather than the position: only a
+             * negative value is an error */
+            disc = xemu_libretro_vfs->seek(h, partitions[i] + 0x10000,
+                                           RETRO_VFS_SEEK_POSITION_START) >= 0 &&
+                   xemu_libretro_vfs->read(h, buf, sizeof(buf)) == (int64_t)sizeof(buf) &&
+                   memcmp(buf, magic, sizeof(buf)) == 0;
+        }
+        if (h) {
+            xemu_libretro_vfs->close(h);
+        }
+        return disc;
     }
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -160,12 +227,6 @@ bool xemu_chihiro_mode(void)
         }
     }
     return chihiro_mode;
-}
-
-/* The fork's easter egg is set in xemu.toml, which the core has none of */
-bool xemu_doge_mode(void)
-{
-    return false;
 }
 
 /* Debug mode: XEMU_DEBUG_MODE=1 or 0, else perf.debug_mode */

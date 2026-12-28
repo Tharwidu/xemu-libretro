@@ -77,12 +77,53 @@ typedef struct PshState {
     bool smooth_shading;
     bool depth_clipping;
     bool z_perspective;
+    /* Signed textures other than G8B8 (A8R8G8B8, R5G6B5, DXT...): bit n,
+     * unit n's g8b8_signed flags apply to its R/G/B/A channels as they are,
+     * each decoded before filtering. signed_clamp: bit n / 4 + n, in the
+     * mipmapped read unit n's U / V clamps to the edge (else wraps). In the
+     * padding after z_perspective, so the shader seeds keep their layout. */
+    uint8_t signed_rgba;
+    uint8_t signed_clamp;
+    /* bit n: unit n is a 32-bit depth buffer at the internal resolution read
+     * as a 16-bit image twice its width (Midtown Madness 3): read through
+     * y16Tex. In the struct's padding, so other shaders keep their seeds. */
+    uint8_t zeta_y16;
+    /* bit n: unit n is a 24-bit depth buffer sampled in place through a
+     * view on its depth aspect (Vulkan): sampler2D, the depth already
+     * normalized, instead of the X8_Y24 copy's usampler2D. In the padding
+     * too, so other shaders keep their seeds. */
+    uint8_t zeta_direct;
 
     unsigned int surface_zeta_format;
     enum PshDepthFormat depth_format;
+
+    /* Native 2D Sampling (libretro option): the Internal Resolution Scale
+     * while it applies (on, above 1x, the draw not additive), else 0 */
+    uint8_t clamp_tex_scale;
+    /* Native 2D Sampling: bit n, texture unit n is a render target (bloom,
+     * blur, the 3D picture), read as the game asks (NNshi); bit 4 + n, unit
+     * n is read with a filtering mag filter (no tie nudge) */
+    uint8_t clamp_tex_rt;
+    /* Signed blending (NV_PGRAPH_BLEND_EQN 5, REVERSE_SUBTRACT_SIGNED, or 6,
+     * ADD_SIGNED), else 0: no host blend equation does it, so the shader
+     * reads the target (blendDest) and blends itself. In the struct's
+     * padding, so the shader seeds keep their layout. */
+    uint8_t signed_blend;
+    /* Scaled depth: bit 4 + n, unit n is a depth buffer
+     * at the internal resolution; bit n, it is point-sampled too: read 1:1 with D3D's
+     * half-texel convention, its coordinate is moved half a native texel
+     * so that each fine pixel takes its own fine texel (NNshi: Battlefront
+     * II's outlines). In the struct's padding, so other shaders keep their
+     * seeds. */
+    uint8_t zeta_pick;
 } PshState;
 
 void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state);
+/* PshState.signed_blend for the pending draw */
+int pgraph_glsl_signed_blend(PGRAPHState *pg);
+/* PshState.clamp_tex_scale for the pending draw (shaders.c checks it: the
+ * blend state and the target's scale change without the shader registers) */
+int pgraph_glsl_native_2d_scale(PGRAPHState *pg);
 
 bool pgraph_glsl_psh_dynamic_pending_take(PshState *out);
 void pgraph_glsl_psh_dynamic_ready(const PshState *state);

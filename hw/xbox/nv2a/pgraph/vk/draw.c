@@ -22,22 +22,16 @@
 #include "qemu/fast-hash.h"
 #include "ui/xemu-settings.h"
 #include "renderer.h"
-
-#ifdef LIBRETRO
-/* Subpixel Offset Scaling (ui/libretro.c): when upscaling, the viewport is
- * moved and widened by 0.5 * (scale - 1) + 0.25 pixels, so the pixel centres
- * of the higher resolution line up with the native ones (upstream xemu PR
- * #3065). Helps some games (Jade Empire, Blinx), breaks others (Splinter
- * Cell), so it is an option, off by default (NNshi). */
-extern int xemu_libretro_subpixel_offset;
-#endif
 #include <math.h>
 
 static void pump_quiesce(PGRAPHVkState *r);
+static void async_quiesce(PGRAPHVkState *r);
+static void workers_stop(void);
 static void gpl_init(PGRAPHVkState *r);
 static void gpl_finalize(PGRAPHVkState *r);
 static void destroy_framebuffer_cache(PGRAPHVkState *r);
 static bool vk_cost_probe_active(PGRAPHState *pg);
+static void blend_dest_destroy(PGRAPHVkState *r);
 
 /* Running average (host or GPU time) the eager submission policy reads,
  * weight 1/16 [HEURISTIC]. */
@@ -181,7 +175,7 @@ static void init_pipeline_cache(PGRAPHState *pg)
     gchar *pc_blob = NULL;
     gsize pc_len = 0;
     char *pc_path = g_strdup_printf("%s/vk_pipeline_cache.bin",
-                                    xemu_settings_get_base_path());
+                                    xemu_settings_get_cache_path(true));
     g_file_get_contents(pc_path, &pc_blob, &pc_len, NULL);
     g_free(pc_path);
 
@@ -240,7 +234,7 @@ static void pcache_save_now(PGRAPHVkState *r)
     if (vkGetPipelineCacheData(r->device, r->vk_pipeline_cache, &pc_len,
                                pc_blob) == VK_SUCCESS) {
         char *pc_path = g_strdup_printf("%s/vk_pipeline_cache.bin",
-                                        xemu_settings_get_base_path());
+                                        xemu_settings_get_cache_path(true));
         g_file_set_contents(pc_path, pc_blob, pc_len, NULL);
         g_free(pc_path);
         r->pcache_saved_len = pc_len;
@@ -354,11 +348,14 @@ void pgraph_vk_finalize_pipelines(PGRAPHState *pg)
     PGRAPHVkState *r = pg->vk_renderer_state;
 
     pump_quiesce(r);
+    async_quiesce(r);
+    workers_stop();
     for (unsigned i = 0; i < r->pump.n; i++) {
         g_array_free(r->pump.retry[i], true);
     }
     g_free(r->pump.state_hash);
     destroy_framebuffer_cache(r);
+    blend_dest_destroy(r);
     finalize_clear_shaders(pg);
     finalize_pipeline_cache(pg);
     /* The linked pipelines the cache flush left in the trash go before the
@@ -874,8 +871,8 @@ static void init_pipeline_key(PGRAPHState *pg, PipelineKey *key)
     /* Only the bits create_pipeline() consumes enter the key: any other bit
      * (e.g. animated ZOFFSET* floats) would make duplicate pipelines. */
     static const uint32_t reg_masks[] = {
-        /* BLEND: EQN | EN | SFACTOR | DFACTOR */
-        0x00000FFF,
+        /* BLEND: EQN | EN | SFACTOR | DFACTOR | LOGICOP | LOGICOP_ENABLE */
+        0x0001FFFF,
         /* BLENDCOLOR: constants, consumed whole */
         0xFFFFFFFF,
         /* CONTROL_0: ZENABLE | ZFUNC | Z/STENCIL/RGBA WRITE_ENABLE */
@@ -900,7 +897,8 @@ static void init_pipeline_key(PGRAPHState *pg, PipelineKey *key)
     /* State set dynamically does not identify a pipeline. */
     key->regs[1] = 0; /* BLENDCOLOR: VK_DYNAMIC_STATE_BLEND_CONSTANTS */
     if (r->dyn_blend) {
-        key->regs[0] = 0;
+        /* the logic op is not dynamic state: it stays in the key */
+        key->regs[0] &= NV_PGRAPH_BLEND_LOGICOP_ENABLE | NV_PGRAPH_BLEND_LOGICOP;
         key->regs[2] &= ~(NV_PGRAPH_CONTROL_0_ALPHA_WRITE_ENABLE |
                           NV_PGRAPH_CONTROL_0_RED_WRITE_ENABLE |
                           NV_PGRAPH_CONTROL_0_GREEN_WRITE_ENABLE |
@@ -995,6 +993,8 @@ typedef struct {
     VkPipelineColorBlendAttachmentState cba;
     VkPipelineDynamicStateCreateInfo dyn;
     VkDynamicState dyn_states[24];
+    VkVertexInputBindingDescription vi_bind[NV2A_VERTEXSHADER_ATTRIBUTES];
+    VkVertexInputAttributeDescription vi_attr[NV2A_VERTEXSHADER_ATTRIBUTES];
     VkPipeline result;
 } LibJob;
 
@@ -1023,14 +1023,17 @@ static QemuThread gpl_worker_thread;
 static QemuMutex gpl_worker_lock;
 static QemuCond gpl_worker_cond;
 static LibJob *gpl_worker_job, *gpl_worker_last;
-static bool gpl_worker_done, gpl_worker_started;
+static bool gpl_worker_done, gpl_worker_started, gpl_worker_exit;
 
 static void *gpl_worker_fn(void *opaque)
 {
     qemu_mutex_lock(&gpl_worker_lock);
     for (;;) {
-        while (!gpl_worker_job) {
+        while (!gpl_worker_job && !gpl_worker_exit) {
             qemu_cond_wait(&gpl_worker_cond, &gpl_worker_lock);
+        }
+        if (!gpl_worker_job) {
+            break;
         }
         LibJob *job = gpl_worker_job;
         qemu_mutex_unlock(&gpl_worker_lock);
@@ -1043,6 +1046,7 @@ static void *gpl_worker_fn(void *opaque)
         gpl_worker_done = true;
         qemu_cond_broadcast(&gpl_worker_cond);
     }
+    qemu_mutex_unlock(&gpl_worker_lock);
     return NULL;
 }
 
@@ -1050,10 +1054,11 @@ static void gpl_worker_submit(LibJob *job)
 {
     if (!gpl_worker_started) {
         gpl_worker_started = true;
+        gpl_worker_exit = false;
         qemu_mutex_init(&gpl_worker_lock);
         qemu_cond_init(&gpl_worker_cond);
         qemu_thread_create(&gpl_worker_thread, "vk-pipe", gpl_worker_fn, NULL,
-                           QEMU_THREAD_DETACHED);
+                           QEMU_THREAD_JOINABLE);
     }
     lib_job_link(job);
 
@@ -1220,6 +1225,7 @@ static uint64_t gpl_frag_hash(PGRAPHVkState *r, VkShaderModule psh,
         VkPipelineColorBlendAttachmentState blend;
         RenderPassState rp;
         uint32_t has_zeta, attachments, blend_valid, push_size;
+        uint32_t logic_op_enable, logic_op;
     } k;
     memset(&k, 0, sizeof(k));
     k.psh = (uint64_t)(uintptr_t)psh;
@@ -1233,6 +1239,9 @@ static uint64_t gpl_frag_hash(PGRAPHVkState *r, VkShaderModule psh,
     }
     k.rp = *rp;
     k.attachments = cb->attachmentCount;
+    /* not dynamic state, so a library of its own */
+    k.logic_op_enable = cb->logicOpEnable;
+    k.logic_op = cb->logicOpEnable ? cb->logicOp : 0;
     if (k.attachments && cb->pAttachments && !r->dyn_blend) {
         k.blend = cb->pAttachments[0];
         k.blend_valid = 1;
@@ -1362,14 +1371,17 @@ static unsigned pump_w, pump_r, pump_d; /* queued, compiled, drained */
 static QemuThread pump_thread;
 static QemuMutex pump_lock;
 static QemuCond pump_cond;
-static bool pump_started;
+static bool pump_started, pump_exit;
 
 static void *pump_worker_fn(void *opaque)
 {
     qemu_mutex_lock(&pump_lock);
     for (;;) {
-        while (pump_r == pump_w) {
+        while (pump_r == pump_w && !pump_exit) {
             qemu_cond_wait(&pump_cond, &pump_lock);
+        }
+        if (pump_r == pump_w) {
+            break;
         }
         LibJob *job = &pump_jobs[pump_r % PUMP_RING];
         qemu_mutex_unlock(&pump_lock);
@@ -1379,8 +1391,11 @@ static void *pump_worker_fn(void *opaque)
         pump_r++;
         qemu_cond_broadcast(&pump_cond);
     }
+    qemu_mutex_unlock(&pump_lock);
     return NULL;
 }
+
+static bool async_in_flight(bool frag, uint64_t hash);
 
 static bool pump_in_flight(bool frag, uint64_t hash)
 {
@@ -1431,10 +1446,11 @@ static void pump_submit(LibJob *job)
     lib_job_link(job); /* ring slots never move */
     if (!pump_started) {
         pump_started = true;
+        pump_exit = false;
         qemu_mutex_init(&pump_lock);
         qemu_cond_init(&pump_cond);
         qemu_thread_create(&pump_thread, "vk-libpump", pump_worker_fn, NULL,
-                           QEMU_THREAD_DETACHED);
+                           QEMU_THREAD_JOINABLE);
     }
     qemu_mutex_lock(&pump_lock);
     pump_w++;
@@ -1465,6 +1481,312 @@ static VkPipelineLayout create_pipeline_layout(PGRAPHVkState *r,
     VkPipelineLayout layout;
     VK_CHECK(vkCreatePipelineLayout(r->device, &info, NULL, &layout));
     return layout;
+}
+
+/*
+ * Asynchronous pipelines (core option, off by default): a draw whose libraries
+ * are not built yet is skipped while workers build them, instead of the guest
+ * waiting for the driver. Slots are taken and landed by the pfifo thread only.
+ */
+#define ASYNC_JOBS 128
+#define ASYNC_WORKERS 4
+enum { ASYNC_FREE, ASYNC_QUEUED, ASYNC_RUNNING, ASYNC_DONE };
+static struct {
+    LibJob job;
+    int phase;
+    uint64_t seq;
+} async_jobs[ASYNC_JOBS];
+static uint64_t async_seq;
+static QemuMutex async_lock;
+static QemuCond async_cond, async_done_cond;
+static bool async_started, async_exit;
+static QemuThread async_threads[ASYNC_WORKERS];
+static int async_nthreads;
+
+#ifdef LIBRETRO
+extern int xemu_libretro_async_pipelines;
+#else
+static int xemu_libretro_async_pipelines;
+#endif
+
+bool pgraph_vk_async_pipelines(PGRAPHVkState *r)
+{
+    return r->pipeline_library && !r->async_force_sync &&
+           qatomic_read(&xemu_libretro_async_pipelines);
+}
+
+static void *async_worker_fn(void *opaque)
+{
+    qemu_mutex_lock(&async_lock);
+    for (;;) {
+        int next = -1;
+        for (int i = 0; i < ASYNC_JOBS; i++) {
+            if (async_jobs[i].phase == ASYNC_QUEUED &&
+                (next < 0 || async_jobs[i].seq < async_jobs[next].seq)) {
+                next = i;
+            }
+        }
+        if (next < 0) {
+            if (async_exit) {
+                break;
+            }
+            qemu_cond_wait(&async_cond, &async_lock);
+            continue;
+        }
+        LibJob *job = &async_jobs[next].job;
+        async_jobs[next].phase = ASYNC_RUNNING;
+        qemu_mutex_unlock(&async_lock);
+        VK_CHECK(vkCreateGraphicsPipelines(job->device, job->cache, 1,
+                                           &job->ci, NULL, &job->result));
+        qemu_mutex_lock(&async_lock);
+        async_jobs[next].phase = ASYNC_DONE;
+        qemu_cond_broadcast(&async_done_cond);
+    }
+    qemu_mutex_unlock(&async_lock);
+    return NULL;
+}
+
+static void async_start(void)
+{
+    if (async_started) {
+        return;
+    }
+    async_started = true;
+    async_exit = false;
+    qemu_mutex_init(&async_lock);
+    qemu_cond_init(&async_cond);
+    qemu_cond_init(&async_done_cond);
+    async_nthreads = MIN(ASYNC_WORKERS,
+                         MAX(1, (int)g_get_num_processors() / 2));
+    for (int i = 0; i < async_nthreads; i++) {
+        qemu_thread_create(&async_threads[i], "vk-async", async_worker_fn,
+                           NULL, QEMU_THREAD_JOINABLE);
+    }
+}
+
+static void worker_join(bool *started, bool *stop, QemuMutex *lock,
+                        QemuCond *cond, QemuThread *threads, int n)
+{
+    if (!*started) {
+        return;
+    }
+    qemu_mutex_lock(lock);
+    *stop = true;
+    qemu_cond_broadcast(cond);
+    qemu_mutex_unlock(lock);
+    for (int i = 0; i < n; i++) {
+        qemu_thread_join(&threads[i]);
+    }
+    qemu_cond_destroy(cond);
+    qemu_mutex_destroy(lock);
+    *started = false;
+}
+
+/* The workers end with the renderer, after the quiesces, and the next one
+ * starts its own: none is left running when the core is unloaded. */
+static void workers_stop(void)
+{
+    bool async_ran = async_started;
+
+    worker_join(&gpl_worker_started, &gpl_worker_exit, &gpl_worker_lock,
+                &gpl_worker_cond, &gpl_worker_thread, 1);
+    gpl_worker_last = NULL;
+    worker_join(&pump_started, &pump_exit, &pump_lock, &pump_cond,
+                &pump_thread, 1);
+    pump_w = pump_r = pump_d = 0;
+    worker_join(&async_started, &async_exit, &async_lock, &async_cond,
+                async_threads, async_nthreads);
+    if (async_ran) {
+        qemu_cond_destroy(&async_done_cond);
+    }
+}
+
+static bool async_in_flight(bool frag, uint64_t hash)
+{
+    if (!async_started) {
+        return false;
+    }
+    bool found = false;
+    qemu_mutex_lock(&async_lock);
+    for (int i = 0; i < ASYNC_JOBS && !found; i++) {
+        found = async_jobs[i].phase != ASYNC_FREE &&
+                async_jobs[i].job.frag == frag &&
+                async_jobs[i].job.hash == hash;
+    }
+    qemu_mutex_unlock(&async_lock);
+    return found;
+}
+
+/* Land finished libraries in the lookup tables (pfifo thread only). */
+static void async_drain(PGRAPHVkState *r)
+{
+    if (!async_started) {
+        return;
+    }
+    for (int i = 0; i < ASYNC_JOBS; i++) {
+        qemu_mutex_lock(&async_lock);
+        bool done = async_jobs[i].phase == ASYNC_DONE;
+        qemu_mutex_unlock(&async_lock);
+        if (!done) {
+            continue;
+        }
+        LibJob *job = &async_jobs[i].job;
+        gpl_store(r, job->frag, job->hash, job->result);
+        vkDestroyPipelineLayout(r->device, job->layout, NULL);
+        for (int m = 0; m < job->nmods; m++) {
+            pgraph_vk_unref_shader_module(r, job->mods[m]);
+        }
+        qemu_mutex_lock(&async_lock);
+        async_jobs[i].phase = ASYNC_FREE;
+        qemu_mutex_unlock(&async_lock);
+    }
+}
+
+static void async_quiesce(PGRAPHVkState *r)
+{
+    if (!async_started) {
+        return;
+    }
+    qemu_mutex_lock(&async_lock);
+    for (int i = 0; i < ASYNC_JOBS; i++) {
+        while (async_jobs[i].phase == ASYNC_QUEUED ||
+               async_jobs[i].phase == ASYNC_RUNNING) {
+            qemu_cond_wait(&async_done_cond, &async_lock);
+        }
+    }
+    qemu_mutex_unlock(&async_lock);
+    async_drain(r);
+}
+
+/* One half of the pipeline described by full: null when it is not built yet,
+ * queued then if may_queue (and if a slot is free, else a later draw does). */
+static VkPipeline async_get_lib(PGRAPHState *pg, bool frag,
+                                const VkGraphicsPipelineCreateInfo *full,
+                                const PipelineKey *key, int num_stages,
+                                bool may_queue)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+    ShaderBinding *b = r->shader_binding;
+    uint64_t hash =
+        frag ? gpl_frag_hash(r, b->psh.module_info->module,
+                             full->pDepthStencilState, full->pColorBlendState,
+                             &key->render_pass_state,
+                             push_constant_size(r, &key->shader_state)) :
+               gpl_pre_hash(r, b->vsh.module_info->module,
+                            b->geom.module_info ? b->geom.module_info->module :
+                                                  VK_NULL_HANDLE,
+                            &key->render_pass_state, full->pRasterizationState,
+                            full->pInputAssemblyState, full->pVertexInputState);
+    bool found;
+    VkPipeline lib = gpl_lookup(r, frag, hash, &found);
+    if (found || !may_queue || async_in_flight(frag, hash) ||
+        pump_in_flight(frag, hash)) {
+        return lib;
+    }
+
+    async_start();
+    int slot = -1;
+    qemu_mutex_lock(&async_lock);
+    for (int i = 0; i < ASYNC_JOBS && slot < 0; i++) {
+        if (async_jobs[i].phase == ASYNC_FREE) {
+            slot = i;
+        }
+    }
+    qemu_mutex_unlock(&async_lock);
+    if (slot < 0) {
+        return VK_NULL_HANDLE;
+    }
+
+    LibJob *job = &async_jobs[slot].job;
+    memset(job, 0, sizeof(*job));
+    job->frag = frag;
+    job->hash = hash;
+    job->device = r->device;
+    job->cache = r->vk_pipeline_cache;
+    job->layout = create_pipeline_layout(r, &b->state);
+    job->lib_info.sType =
+        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+    job->ci = (VkGraphicsPipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+        .stageCount = frag ? 1 : num_stages - 1,
+        .layout = job->layout,
+        .renderPass = full->renderPass,
+    };
+    if (frag) {
+        job->lib_info.flags =
+            VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT |
+            VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+        job->mods[job->nmods++] = b->psh.module_info;
+        job->stages[0] = full->pStages[num_stages - 1];
+        job->ms = *full->pMultisampleState;
+        if (full->pDepthStencilState) {
+            job->ds = *full->pDepthStencilState;
+        }
+        job->cb = *full->pColorBlendState;
+        if (job->cb.attachmentCount) {
+            job->cba = full->pColorBlendState->pAttachments[0];
+        }
+    } else {
+        job->lib_info.flags =
+            VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT |
+            VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+        job->mods[job->nmods++] = b->vsh.module_info;
+        if (b->geom.module_info) {
+            job->mods[job->nmods++] = b->geom.module_info;
+        }
+        for (int i = 0; i < num_stages - 1; i++) {
+            job->stages[i] = full->pStages[i];
+        }
+        job->vi = *full->pVertexInputState;
+        memcpy(job->vi_bind, job->vi.pVertexBindingDescriptions,
+               job->vi.vertexBindingDescriptionCount * sizeof(job->vi_bind[0]));
+        memcpy(job->vi_attr, job->vi.pVertexAttributeDescriptions,
+               job->vi.vertexAttributeDescriptionCount *
+                   sizeof(job->vi_attr[0]));
+        job->vi.pVertexBindingDescriptions = job->vi_bind;
+        job->vi.pVertexAttributeDescriptions = job->vi_attr;
+        job->ia = *full->pInputAssemblyState;
+        job->vp = *full->pViewportState;
+        job->raster = *full->pRasterizationState;
+    }
+    for (int i = 0; i < job->nmods; i++) {
+        pgraph_vk_ref_shader_module(job->mods[i]);
+    }
+    job->dyn = *full->pDynamicState;
+    assert(job->dyn.dynamicStateCount <= ARRAY_SIZE(job->dyn_states));
+    memcpy(job->dyn_states, full->pDynamicState->pDynamicStates,
+           job->dyn.dynamicStateCount * sizeof(job->dyn_states[0]));
+    lib_job_link(job); /* slots never move */
+
+    /* What the pipeline cache holds (an earlier session built it) comes
+     * back at once: built here, the draw is not skipped. */
+    if (r->cache_control) {
+        job->ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        VkPipeline quick = VK_NULL_HANDLE;
+        VkResult res = vkCreateGraphicsPipelines(
+            r->device, r->vk_pipeline_cache, 1, &job->ci, NULL, &quick);
+        job->ci.flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        if (res == VK_SUCCESS && quick) {
+            nv2a_profile_inc_counter(NV2A_PROF_PIPELINE_CACHED);
+            gpl_store(r, frag, hash, quick);
+            vkDestroyPipelineLayout(r->device, job->layout, NULL);
+            for (int m = 0; m < job->nmods; m++) {
+                pgraph_vk_unref_shader_module(r, job->mods[m]);
+            }
+            return quick; /* the slot was never taken */
+        }
+        if (quick) {
+            vkDestroyPipeline(r->device, quick, NULL);
+        }
+    }
+
+    qemu_mutex_lock(&async_lock);
+    async_jobs[slot].seq = async_seq++;
+    async_jobs[slot].phase = ASYNC_QUEUED;
+    qemu_cond_signal(&async_cond);
+    qemu_mutex_unlock(&async_lock);
+    return VK_NULL_HANDLE;
 }
 
 /* Dynamic states of a library built ahead of its draw (pump, prewarm), the
@@ -1555,7 +1877,8 @@ static int pump_state(PGRAPHState *pg, const ShaderState *st,
                                      geom ? geom->module : VK_NULL_HANDLE,
                                      rp, &raster, &ia, &vi);
     gpl_lookup(r, false, pre_hash, &found);
-    if (!found && !pump_in_flight(false, pre_hash)) {
+    if (!found && !pump_in_flight(false, pre_hash) &&
+        !async_in_flight(false, pre_hash)) {
         LibJob *job = &pump_jobs[pump_w % PUMP_RING];
         memset(job, 0, sizeof(*job));
         job->frag = false;
@@ -1617,7 +1940,8 @@ static int pump_state(PGRAPHState *pg, const ShaderState *st,
         gpl_frag_hash(r, psh->module, r->zeta_binding ? &ds : NULL, &cb, rp,
                       push_constant_size(r, st));
     gpl_lookup(r, true, frag_hash, &found);
-    if (!found && !pump_in_flight(true, frag_hash)) {
+    if (!found && !pump_in_flight(true, frag_hash) &&
+        !async_in_flight(true, frag_hash)) {
         LibJob *job = &pump_jobs[pump_w % PUMP_RING];
         memset(job, 0, sizeof(*job));
         job->frag = true;
@@ -1776,6 +2100,10 @@ void pgraph_vk_prewarm_shaders(NV2AState *d)
         !r->dyn_vertex_input || !r->device || !r->color_binding) {
         return;
     }
+    /* This compiles in line, GLSL included; the draw will queue it. */
+    if (pgraph_vk_async_pipelines(r)) {
+        return;
+    }
 
     int saved_prim = pg->primitive_mode;
     if (pg->primitive_mode == PRIM_TYPE_INVALID) {
@@ -1878,31 +2206,28 @@ void pgraph_vk_prewarm_shaders(NV2AState *d)
     }
 }
 
-static void create_pipeline(PGRAPHState *pg)
+/* The pipeline of the state bound. False when it has to wait for its libraries
+ * (asynchronous pipelines), which it queues if may_queue. */
+static bool build_pipeline(PGRAPHState *pg, bool may_queue)
 {
-    NV2A_VK_DGROUP_BEGIN("Creating pipeline");
-
-    NV2AState *d = container_of(pg, NV2AState, pgraph);
     PGRAPHVkState *r = pg->vk_renderer_state;
-
-    pgraph_vk_bind_textures(d);
-    pgraph_vk_bind_shaders(pg);
-
-    // FIXME: If nothing was dirty, don't even try creating the key or hashing.
-    //        Just use the same pipeline.
-    bool pipeline_dirty = check_pipeline_dirty(pg);
-
-    pgraph_clear_dirty_reg_map(pg);
-    // FIXME: We could clear less
-
-    if (r->pipeline_binding && !pipeline_dirty) {
-        NV2A_VK_DPRINTF("Cache hit");
-        NV2A_VK_DGROUP_END();
-        return;
-    }
 
     PipelineKey key;
     init_pipeline_key(pg, &key);
+
+    /* The dirty check above is coarse: a register rewritten with its value,
+     * or new textures (not part of the key), land here with the pipeline
+     * already bound. Comparing against it is cheaper than hashing the key
+     * (several KB) and looking it up again on every such draw. */
+    if (r->pipeline_binding &&
+        r->pipeline_binding->pipeline != VK_NULL_HANDLE &&
+        !memcmp(&r->pipeline_binding->key, &key, sizeof(key))) {
+        /* Same binding as the lookup below would return: nothing to
+         * rebind (the flag is only ever set here and at the lookups). */
+        r->pipeline_binding_changed = false;
+        return true;
+    }
+
     uint64_t hash = fast_hash((void *)&key, sizeof(key));
 
     LruNode *node = lru_lookup(&r->pipeline_cache, hash, &key);
@@ -1911,12 +2236,10 @@ static void create_pipeline(PGRAPHState *pg)
         NV2A_VK_DPRINTF("Cache hit");
         r->pipeline_binding_changed = r->pipeline_binding != snode;
         r->pipeline_binding = snode;
-        NV2A_VK_DGROUP_END();
-        return;
+        return true;
     }
 
     NV2A_VK_DPRINTF("Cache miss");
-    nv2a_profile_inc_counter(NV2A_PROF_PIPELINE_GEN);
 
     memcpy(&snode->key, &key, sizeof(key));
 
@@ -2085,15 +2408,31 @@ static void create_pipeline(PGRAPHState *pg)
             pgraph_blend_equation_vk_map[equation];
         color_blend_attachment.alphaBlendOp =
             pgraph_blend_equation_vk_map[equation];
+        /* signed blending is done by the shader (blendDest) */
+        if (equation >= 5) {
+            color_blend_attachment.blendEnable = VK_FALSE;
+        }
 
         uint32_t blend_color = pgraph_reg_r(pg, NV_PGRAPH_BLENDCOLOR);
         pgraph_argb_pack32_to_rgba_float(blend_color, blend_constant);
     }
 
+    VkBool32 logic_op_enable = VK_FALSE;
+    VkLogicOp logic_op = VK_LOGIC_OP_COPY;
+    if (r->color_binding &&
+        (pgraph_reg_r(pg, NV_PGRAPH_BLEND) & NV_PGRAPH_BLEND_LOGICOP_ENABLE)) {
+        uint32_t nv_logic_op = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_BLEND),
+                                        NV_PGRAPH_BLEND_LOGICOP);
+        assert(nv_logic_op < ARRAY_SIZE(pgraph_blend_logicop_vk_map));
+        logic_op_enable = VK_TRUE;
+        logic_op = pgraph_blend_logicop_vk_map[nv_logic_op];
+        color_blend_attachment.blendEnable = VK_FALSE;
+    }
+
     VkPipelineColorBlendStateCreateInfo color_blending = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .logicOpEnable = VK_FALSE,
-        .logicOp = VK_LOGIC_OP_COPY,
+        .logicOpEnable = logic_op_enable,
+        .logicOp = logic_op,
         .attachmentCount = r->color_binding ? 1 : 0,
         .pAttachments = r->color_binding ? &color_blend_attachment : NULL,
         .blendConstants[0] = blend_constant[0],
@@ -2156,20 +2495,37 @@ static void create_pipeline(PGRAPHState *pg)
         .basePipelineHandle = VK_NULL_HANDLE,
     };
     VkPipeline pipeline;
-    if (r->pipeline_library) {
-        uint64_t frag_hash;
-        bool frag_pending;
-        VkPipeline frag =
-            gpl_frag_begin(pg, &pipeline_create_info, &key, layout,
-                           num_active_shader_stages, &frag_hash,
-                           &frag_pending);
-        /* The fragment stage is the last one. */
-        VkPipeline pre = gpl_get_pre(pg, &pipeline_create_info, &key, layout,
-                                     num_active_shader_stages - 1);
-        if (frag_pending) {
-            frag = gpl_frag_end(pg, frag_hash);
+    VkPipeline libs[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    bool async = pgraph_vk_async_pipelines(r);
+    if (async) {
+        async_drain(r);
+        libs[0] = async_get_lib(pg, false, &pipeline_create_info, &key,
+                                num_active_shader_stages, may_queue);
+        libs[1] = async_get_lib(pg, true, &pipeline_create_info, &key,
+                                num_active_shader_stages, may_queue);
+        if (!libs[0] || !libs[1]) {
+            vkDestroyPipelineLayout(r->device, layout, NULL);
+            return false;
         }
-        VkPipeline libs[2] = { pre, frag };
+    }
+    nv2a_profile_inc_counter(NV2A_PROF_PIPELINE_GEN);
+    if (r->pipeline_library) {
+        if (!async) {
+            uint64_t frag_hash;
+            bool frag_pending;
+            VkPipeline frag =
+                gpl_frag_begin(pg, &pipeline_create_info, &key, layout,
+                               num_active_shader_stages, &frag_hash,
+                               &frag_pending);
+            /* The fragment stage is the last one. */
+            VkPipeline pre = gpl_get_pre(pg, &pipeline_create_info, &key, layout,
+                                         num_active_shader_stages - 1);
+            if (frag_pending) {
+                frag = gpl_frag_end(pg, frag_hash);
+            }
+            libs[0] = pre;
+            libs[1] = frag;
+        }
         VkPipelineLibraryCreateInfoKHR link_info = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
             .libraryCount = 2,
@@ -2197,8 +2553,91 @@ static void create_pipeline(PGRAPHState *pg)
 
     r->pipeline_binding = snode;
     r->pipeline_binding_changed = true;
+    return true;
+}
 
+
+static bool create_pipeline_skippable(PGRAPHState *pg);
+
+/* False: not built yet (asynchronous pipelines), the draw is skipped. */
+static bool create_pipeline(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    r->async_force_sync = false;
+    bool ok = create_pipeline_skippable(pg);
+    r->async_force_sync = false;
+    return ok;
+}
+
+static bool create_pipeline_skippable(PGRAPHState *pg)
+{
+    NV2A_VK_DGROUP_BEGIN("Creating pipeline");
+
+    NV2AState *d = container_of(pg, NV2AState, pgraph);
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    pgraph_vk_bind_textures(d);
+    pg->tex_units_rt = 0;
+    pg->tex_units_zeta = 0;
+    pg->tex_units_y16 = 0;
+    pg->tex_units_zdirect = 0;
+    for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+        if (!pgraph_is_texture_enabled(pg, i) || !r->texture_bindings[i]) {
+            continue;
+        }
+        if (r->texture_bindings[i]->zeta_scaled) {
+            pg->tex_units_zeta |= 1 << i;
+        }
+        if (r->texture_bindings[i]->zeta_y16 &&
+            r->texture_bindings[i]->zeta_scaled) {
+            pg->tex_units_y16 |= 1 << i;
+        }
+        if (r->texture_bindings[i]->from_surface) {
+            pg->tex_units_rt |= 1 << i;
+        }
+        if (r->texture_bindings[i]->zeta_direct) {
+            pg->tex_units_zdirect |= 1 << i;
+        }
+    }
+    if (!pgraph_vk_bind_shaders(pg)) {
+        r->async_pending = true;
+        r->pipeline_binding = NULL;
+        nv2a_profile_inc_counter(NV2A_PROF_DRAW_SKIPPED);
+        NV2A_VK_DGROUP_END();
+        return false;
+    }
+    if (r->async_pending) {
+        /* The draw skipped before this one took these along. */
+        r->shader_bindings_changed = true;
+        r->texture_bindings_changed = true;
+        r->uniforms_changed = true;
+    }
+
+    // FIXME: If nothing was dirty, don't even try creating the key or hashing.
+    //        Just use the same pipeline.
+    bool pipeline_dirty = check_pipeline_dirty(pg);
+
+    pgraph_clear_dirty_reg_map(pg);
+    // FIXME: We could clear less
+
+    if (r->pipeline_binding && !pipeline_dirty) {
+        NV2A_VK_DPRINTF("Cache hit");
+        NV2A_VK_DGROUP_END();
+        return true;
+    }
+
+    r->async_pending = !build_pipeline(pg, true);
+    if (r->async_pending && !(pgraph_vk_bind_sibling_shader(pg) &&
+                              build_pipeline(pg, false))) {
+        /* Nothing may draw with the pipeline of other state. */
+        r->pipeline_binding = NULL;
+        nv2a_profile_inc_counter(NV2A_PROF_DRAW_SKIPPED);
+        NV2A_VK_DGROUP_END();
+        return false;
+    }
     NV2A_VK_DGROUP_END();
+    return true;
 }
 
 static void push_vertex_attr_values(PGRAPHState *pg)
@@ -2386,6 +2825,16 @@ static void begin_render_pass(PGRAPHState *pg)
         .clearValueCount = 0,
         .pClearValues = NULL,
     };
+    pgraph_vk_crumb(r, r->command_buffer,
+                    "render pass: color %08" HWADDR_PRIx " %ux%u, zeta %08"
+                    HWADDR_PRIx " %ux%u, area %ux%u",
+                    r->color_binding ? r->color_binding->vram_addr : 0,
+                    r->color_binding ? r->color_binding->width : 0,
+                    r->color_binding ? r->color_binding->height : 0,
+                    r->zeta_binding ? r->zeta_binding->vram_addr : 0,
+                    r->zeta_binding ? r->zeta_binding->width : 0,
+                    r->zeta_binding ? r->zeta_binding->height : 0,
+                    vp_width, vp_height);
     vkCmdBeginRenderPass(r->command_buffer, &render_pass_begin_info,
                          VK_SUBPASS_CONTENTS_INLINE);
     r->in_render_pass = true;
@@ -2635,12 +3084,22 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
         }
 
         VK_CHECK(vkBeginCommandBuffer(sync_cmd, &sync_begin_info));
+        pgraph_vk_crumb(r, sync_cmd,
+                        "staging sync: index %zu, inline vertices %zu, "
+                        "uniforms %zu bytes",
+                        (size_t)r->storage_buffers[BUFFER_INDEX_STAGING]
+                            .buffer_offset,
+                        (size_t)r->storage_buffers[BUFFER_VERTEX_INLINE_STAGING]
+                            .buffer_offset,
+                        (size_t)r->storage_buffers[BUFFER_UNIFORM_STAGING]
+                            .buffer_offset);
         sync_staging_buffer(pg, sync_cmd, BUFFER_INDEX_STAGING, BUFFER_INDEX);
         sync_staging_buffer(pg, sync_cmd, BUFFER_VERTEX_INLINE_STAGING,
                                 BUFFER_VERTEX_INLINE);
         sync_staging_buffer(pg, sync_cmd, BUFFER_UNIFORM_STAGING,
                             BUFFER_UNIFORM);
         flush_memory_buffer(pg, sync_cmd);
+        pgraph_vk_crumb(r, sync_cmd, "staging sync end");
         VK_CHECK(vkEndCommandBuffer(sync_cmd));
 
         VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -2692,6 +3151,11 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
 
         r->in_command_buffer = false;
         r->slot_fence_pending[r->slot] = true;
+        /* xemu#3139: the next recording starts at draw_time; without the
+         * step the surface drawn last here would count as pending in it
+         * (draw_time >= command_buffer_start_time) and be submitted and
+         * waited for again when presented or read back */
+        pg->draw_time++;
 
         bool async_ok = finish_is_async(finish_reason);
         if (async_ok) {
@@ -2859,6 +3323,7 @@ static void teardown_after_settle(PGRAPHState *pg)
     r->descriptor_set_index = 0;
     pgraph_vk_trash_drain(r);
     pgraph_vk_compute_finish_complete(r);
+    pgraph_vk_kind_finish_complete(r);
 
     /* Every submission so far has retired. */
     r->settled_submit = r->submit_count;
@@ -3001,8 +3466,14 @@ static void emit_dynamic_state(PGRAPHState *pg, bool force)
         VkColorComponentFlags write_mask = color_write_mask(control_0);
         vkCmdSetColorWriteMaskEXT(cmd, 0, 1, &write_mask);
 
-        VkBool32 blend_enable = (blend & NV_PGRAPH_BLEND_EN) ? VK_TRUE :
-                                                               VK_FALSE;
+        /* a logic op replaces blending (build_pipeline) */
+        VkBool32 blend_enable =
+            (blend & NV_PGRAPH_BLEND_EN) &&
+                    !(r->color_binding &&
+                      (blend & NV_PGRAPH_BLEND_LOGICOP_ENABLE)) &&
+                    GET_MASK(blend, NV_PGRAPH_BLEND_EQN) < 5 ?
+                VK_TRUE :
+                VK_FALSE;
         vkCmdSetColorBlendEnableEXT(cmd, 0, 1, &blend_enable);
 
         uint32_t sfactor = GET_MASK(blend, NV_PGRAPH_BLEND_SFACTOR);
@@ -3177,7 +3648,170 @@ void pgraph_vk_end_nondraw_commands(PGRAPHState *pg, VkCommandBuffer cmd)
 // buffer. For other reasons though (like descriptor set amount, surface
 // changes, etc) we do flush often.
 
-static void begin_pre_draw(PGRAPHState *pg)
+/* False: the draw is skipped (asynchronous pipelines), never a clear. */
+/* Signed blending: no host blend equation adds or subtracts a signed
+ * source, so the shader blends itself from a copy of the colour target as
+ * it is before the draw (blendDest). A copy rather than reading the
+ * attachment in the render pass: render passes and the pipeline libraries
+ * stay as they are. The copy is made per draw, so one draw's primitives do
+ * not see each other (as on GL with a texture barrier). */
+static bool signed_blend_draw(PGRAPHVkState *r)
+{
+    return r->color_binding && r->shader_binding &&
+           r->shader_binding->state.psh.signed_blend;
+}
+
+static void blend_dest_destroy(PGRAPHVkState *r)
+{
+    if (r->blend_dest.image) {
+        struct XemuVkTrashEntry e = {
+            .image_view = r->blend_dest.view,
+            .image = r->blend_dest.image,
+            .allocation = r->blend_dest.allocation,
+        };
+        pgraph_vk_trash_push(r, &e);
+    }
+    memset(&r->blend_dest, 0, sizeof(r->blend_dest));
+}
+
+static void blend_dest_dims(SurfaceBinding *c, unsigned int *w,
+                            unsigned int *h)
+{
+    *w = (c->width ? c->width : 1) * c->scale;
+    *h = (c->height ? c->height : 1) * c->scale;
+}
+
+/* Before the descriptor sets are written: an image the size and format of
+ * the colour target */
+static void blend_dest_ensure(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+    if (!signed_blend_draw(r)) {
+        return;
+    }
+    SurfaceBinding *c = r->color_binding;
+    unsigned int w, h;
+    blend_dest_dims(c, &w, &h);
+    if (r->blend_dest.image && r->blend_dest.format == c->host_fmt.vk_format &&
+        r->blend_dest.width == w && r->blend_dest.height == h) {
+        return;
+    }
+    blend_dest_destroy(r);
+
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .extent = { w, h, 1 },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .format = c->host_fmt.vk_format,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VmaAllocationCreateInfo aci = {
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+    };
+    VK_CHECK(vmaCreateImage(r->allocator, &ici, &aci, &r->blend_dest.image,
+                            &r->blend_dest.allocation, NULL));
+    VkImageViewCreateInfo vci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = r->blend_dest.image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = c->host_fmt.vk_format,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    VK_CHECK(vkCreateImageView(r->device, &vci, NULL, &r->blend_dest.view));
+    r->blend_dest.format = c->host_fmt.vk_format;
+    r->blend_dest.width = w;
+    r->blend_dest.height = h;
+    /* the descriptor sets name the new view */
+    r->texture_bindings_changed = true;
+}
+
+/* Outside the render pass, right before the draw */
+static void blend_dest_copy(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+    SurfaceBinding *c = r->color_binding;
+    VkCommandBuffer cmd = r->command_buffer;
+    const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                                            0, 1 };
+
+    VkImageMemoryBarrier pre[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = c->image,
+            .subresourceRange = range,
+        },
+        {
+            /* the previous signed draw's reads end before the copy */
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = r->blend_dest.image,
+            .subresourceRange = range,
+        },
+    };
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
+                         2, pre);
+
+    VkImageCopy region = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .extent = { r->blend_dest.width, r->blend_dest.height, 1 },
+    };
+    vkCmdCopyImage(cmd, c->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   r->blend_dest.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &region);
+
+    VkImageMemoryBarrier post[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = c->image,
+            .subresourceRange = range,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = r->blend_dest.image,
+            .subresourceRange = range,
+        },
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 0, NULL, 0, NULL, 2, post);
+}
+
+static bool begin_pre_draw(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
 
@@ -3201,7 +3835,9 @@ static void begin_pre_draw(PGRAPHState *pg)
     if (pg->clearing) {
         create_clear_pipeline(pg);
     } else {
-        create_pipeline(pg);
+        if (!create_pipeline(pg)) {
+            return false;
+        }
     }
 
     bool render_pass_dirty = r->pipeline_binding->render_pass != r->render_pass;
@@ -3221,12 +3857,14 @@ static void begin_pre_draw(PGRAPHState *pg)
         r->framebuffer_dirty = false;
     }
     if (!pg->clearing) {
+        blend_dest_ensure(pg);
         pgraph_vk_update_descriptor_sets(pg);
     }
     pgraph_vk_ensure_command_buffer(pg);
     if (r->framebuffer == VK_NULL_HANDLE) {
         create_frame_buffer(pg);
     }
+    return true;
 }
 
 static float clamp_line_width_to_device_limits(PGRAPHState *pg, float width)
@@ -3269,6 +3907,9 @@ static void begin_draw(PGRAPHState *pg)
 
     if (pg->clearing) {
         end_render_pass(r);
+    } else if (signed_blend_draw(r) && r->blend_dest.image) {
+        end_render_pass(r);
+        blend_dest_copy(pg);
     }
 
     bool must_bind_pipeline = r->pipeline_binding_changed;
@@ -3290,20 +3931,9 @@ static void begin_draw(PGRAPHState *pg)
                      vp_height = pg->surface_binding_dim.height;
         pgraph_apply_scaling_factor(pg, &vp_width, &vp_height);
 
-#ifdef LIBRETRO
-        float vp_offset = qatomic_read(&xemu_libretro_subpixel_offset) &&
-                          pg->surface_scale_factor > 1
-                          ? 0.5f * (pg->surface_scale_factor - 1) + 0.25f
-                          : 0.0f;
-#else
-        float vp_offset = 0.0f;
-#endif
-
         VkViewport viewport = {
-            .x = -vp_offset,
-            .y = -vp_offset,
-            .width = vp_width + vp_offset,
-            .height = vp_height + vp_offset,
+            .width = vp_width,
+            .height = vp_height,
             .minDepth = 0.0,
             .maxDepth = 1.0,
         };
@@ -3402,6 +4032,7 @@ void pgraph_vk_draw_end(NV2AState *d)
     }
 
     pgraph_vk_flush_draw(d);
+    pgraph_vsh_carryover_update(pg);
 
     if (vk_cost_probe_active(pg)) {
         /* Tally after the flush, unlike GL: a finish during vertex streaming
@@ -3635,6 +4266,22 @@ static void sync_vertex_ram_buffer(PGRAPHState *pg)
     // Align sync requirements to page boundaries
     NV2A_VK_DGROUP_BEGIN("Sync vertex RAM buffer");
 
+    /* Vertices the GPU rendered into a surface: written back first and
+     * taken as a guest write, so they are not read stale from the mirror
+     * (the Vulkan side of upstream bf45c03, GL only there). By the range
+     * the draw gave, not widened to pages: Midnight Club 3's vertices end
+     * on the page its depth buffer starts on, which was downloaded 730
+     * times a second though no vertex lies in it (NNshi). */
+    MemorySyncRequirement written_back[NV2A_VERTEXSHADER_ATTRIBUTES];
+    int num_written_back = 0;
+    for (int i = 0; i < r->num_vertex_ram_buffer_syncs; i++) {
+        const MemorySyncRequirement *q = &r->vertex_ram_buffer_syncs[i];
+        if (pgraph_vk_download_surfaces_in_range_if_dirty(pg, q->addr,
+                                                          q->size)) {
+            written_back[num_written_back++] = *q;
+        }
+    }
+
     for (int i = 0; i < r->num_vertex_ram_buffer_syncs; i++) {
         NV2A_VK_DPRINTF("Need to sync vertex memory @%" HWADDR_PRIx
                         ", %" HWADDR_PRIx " bytes",
@@ -3701,8 +4348,15 @@ static void sync_vertex_ram_buffer(PGRAPHState *pg)
 
         NV2A_VK_DPRINTF("- %d: %08"HWADDR_PRIx" %zd bytes", i, addr, size);
 
+        bool downloaded = false;
+        for (int j = 0; j < num_written_back && !downloaded; j++) {
+            downloaded = written_back[j].addr < addr + size &&
+                         addr < written_back[j].addr + written_back[j].size;
+        }
+
         bool dirty = memory_region_test_and_clear_dirty(d->vram, addr, size,
                                                         DIRTY_MEMORY_NV2A);
+        dirty |= downloaded;
         bool stale = find_next_bit(r->vertex_stale_bitmap, end_bit,
                                    start_bit) < end_bit;
         bool consumed = find_next_bit(r->vertex_consumed_bitmap, end_bit,
@@ -4028,22 +4682,64 @@ static void get_size_and_count_for_format(VkFormat fmt, size_t *size, size_t *co
 
 typedef struct VertexBufferRemap {
     uint16_t attributes;
+    uint32_t first_vertex; /* the first vertex copied */
     size_t buffer_space_required;
     struct {
-        VkDeviceAddress offset;
+        VkDeviceAddress offset; /* of first_vertex's copy */
         VkDeviceSize old_stride;
         VkDeviceSize new_stride;
+        size_t element_size;
     } map[NV2A_VERTEXSHADER_ATTRIBUTES];
 } VertexBufferRemap;
 
+/* Lay the remapped attributes out one after another, each holding the
+ * vertices first..num_vertices-1 */
+static void remap_layout(VertexBufferRemap *remap, uint32_t first,
+                         uint32_t num_vertices)
+{
+    VkDeviceAddress output_offset = 0;
+
+    for (int attr_id = 0; attr_id < NV2A_VERTEXSHADER_ATTRIBUTES; attr_id++) {
+        if (!(remap->attributes & (1 << attr_id))) {
+            continue;
+        }
+        remap->map[attr_id].offset =
+            ROUND_UP(output_offset, remap->map[attr_id].element_size);
+        output_offset = remap->map[attr_id].offset +
+                        remap->map[attr_id].new_stride * (num_vertices - first);
+    }
+    remap->first_vertex = first;
+    remap->buffer_space_required = output_offset;
+}
+
+static void remap_reserve(PGRAPHState *pg, VertexBufferRemap *remap)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+    StorageBuffer *buffer = &r->storage_buffers[BUFFER_VERTEX_INLINE_STAGING];
+    VkDeviceSize starting_offset = ROUND_UP(buffer->buffer_offset, 16);
+    size_t total_space_required =
+        (starting_offset - buffer->buffer_offset) + remap->buffer_space_required;
+    ensure_buffer_space(pg, BUFFER_VERTEX_INLINE_STAGING, total_space_required);
+    buffer->buffer_offset = ROUND_UP(buffer->buffer_offset, 16);
+}
+
+/*
+ * Only the vertices from first_vertex (the draw's lowest index) on are copied
+ * and given space; each attribute is then bound first_vertex vertices before
+ * its copy, so the draw's indices find their vertices where they were, and the
+ * vertices below, which the draw never reads, are whatever lies there. Space
+ * for every vertex from 0 filled the staging buffer with a large vertex buffer
+ * and few vertices drawn from it: a wait for the GPU 156 times a second in
+ * Driv3r (NNshi's profile, FINISH_NEED_BUFFER_SPACE). The binding cannot start
+ * before the buffer, so near its start the space is for vertex 0 on again.
+ */
 static VertexBufferRemap remap_unaligned_attributes(PGRAPHState *pg,
+                                                    uint32_t first_vertex,
                                                     uint32_t num_vertices)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
 
     VertexBufferRemap remap = {0};
-
-    VkDeviceAddress output_offset = 0;
 
     for (int attr_id = 0; attr_id < NV2A_VERTEXSHADER_ATTRIBUTES; attr_id++) {
         int desc_loc = r->vertex_attribute_to_description_location[attr_id];
@@ -4068,9 +4764,9 @@ static VertexBufferRemap remap_unaligned_attributes(PGRAPHState *pg,
         }
 
         remap.attributes |= 1 << attr_id;
-        remap.map[attr_id].offset = ROUND_UP(output_offset, element_size);
         remap.map[attr_id].old_stride = desc->stride;
         remap.map[attr_id].new_stride = element_size * element_count;
+        remap.map[attr_id].element_size = element_size;
 
         // fprintf(stderr,
         //         "attr %02d remapped: "
@@ -4081,21 +4777,34 @@ static VertexBufferRemap remap_unaligned_attributes(PGRAPHState *pg,
         //         remap.map[attr_id].old_stride,
         //         remap.map[attr_id].new_stride);
 
-        output_offset =
-            remap.map[attr_id].offset + remap.map[attr_id].new_stride * num_vertices;
         desc->stride = remap.map[attr_id].new_stride;
     }
 
-    remap.buffer_space_required = output_offset;
+    if (!remap.attributes) {
+        return remap;
+    }
 
-    // reserve space
-    if (remap.attributes) {
-        StorageBuffer *buffer = &r->storage_buffers[BUFFER_VERTEX_INLINE_STAGING];
-        VkDeviceSize starting_offset = ROUND_UP(buffer->buffer_offset, 16);
-        size_t total_space_required =
-            (starting_offset - buffer->buffer_offset) + remap.buffer_space_required;
-        ensure_buffer_space(pg, BUFFER_VERTEX_INLINE_STAGING, total_space_required);
-        buffer->buffer_offset = ROUND_UP(buffer->buffer_offset, 16);
+    /* without the drawn-range copy (non-libretro builds): from vertex 0 */
+    if (first_vertex > num_vertices ||
+        !qatomic_read(&xemu_libretro_remap_range)) {
+        first_vertex = 0;
+    }
+    remap_layout(&remap, first_vertex, num_vertices);
+    remap_reserve(pg, &remap);
+
+    if (first_vertex) {
+        VkDeviceSize base =
+            r->storage_buffers[BUFFER_VERTEX_INLINE_STAGING].buffer_offset;
+        for (int attr_id = 0; attr_id < NV2A_VERTEXSHADER_ATTRIBUTES;
+             attr_id++) {
+            if ((remap.attributes & (1 << attr_id)) &&
+                base + remap.map[attr_id].offset <
+                    (VkDeviceSize)first_vertex * remap.map[attr_id].new_stride) {
+                remap_layout(&remap, 0, num_vertices);
+                remap_reserve(pg, &remap);
+                break;
+            }
+        }
     }
 
     return remap;
@@ -4119,7 +4828,6 @@ remap_copy_fixed(uint8_t *out, const uint8_t *in, size_t n, size_t old_stride,
 
 static void copy_remapped_attributes_to_inline_buffer(PGRAPHState *pg,
                                                       VertexBufferRemap remap,
-                                                      uint32_t start_vertex,
                                                       uint32_t num_vertices)
 {
     NV2AState *d = container_of(pg, NV2AState, pgraph);
@@ -4130,13 +4838,20 @@ static void copy_remapped_attributes_to_inline_buffer(PGRAPHState *pg,
         return;
     }
 
+    /* remap_unaligned_attributes reserved the space at a 16-byte boundary,
+     * which the copy starts at; checked at 256 it failed whenever the
+     * staging buffer's end lay between the two (Driv3r, NNshi) */
     assert(pgraph_vk_buffer_has_space_for(pg, BUFFER_VERTEX_INLINE_STAGING,
-                                          remap.buffer_space_required, 256));
+                                          remap.buffer_space_required, 16));
 
     // FIXME: SIMD memcpy
     // FIXME: Caching
-    // FIXME: Account for only what is drawn
-    assert(start_vertex == 0);
+    /* Only the vertices the draw can reach, first_vertex up to num_vertices
+     * (remap_unaligned_attributes). An indexed draw over a large vertex
+     * buffer copied everything from 0 to its highest index for every draw:
+     * half of Driv3r's NV2A thread (NNshi's profile, remap_copy_fixed 49 %). */
+    uint32_t start_vertex = remap.first_vertex;
+    assert(start_vertex <= num_vertices);
     assert(buffer->mapped);
 
     // Copy vertex data
@@ -4148,43 +4863,48 @@ static void copy_remapped_attributes_to_inline_buffer(PGRAPHState *pg,
         VkDeviceSize attr_buffer_offset =
             buffer->buffer_offset + remap.map[attr_id].offset;
 
-        uint8_t *out_ptr = buffer->mapped + attr_buffer_offset;
-        uint8_t *in_ptr = d->vram_ptr + r->vertex_attribute_offsets[attr_id];
-
         size_t new_stride = remap.map[attr_id].new_stride;
         size_t old_stride = remap.map[attr_id].old_stride;
+        uint8_t *out_ptr = buffer->mapped + attr_buffer_offset;
+        uint8_t *in_ptr = d->vram_ptr + r->vertex_attribute_offsets[attr_id] +
+                          (size_t)start_vertex * old_stride;
+        uint32_t count = num_vertices - start_vertex;
+
         if (new_stride == old_stride) {
-            memcpy(out_ptr, in_ptr, new_stride * num_vertices);
+            memcpy(out_ptr, in_ptr, new_stride * count);
         } else {
             switch (new_stride) {
             case 2:
-                remap_copy_fixed(out_ptr, in_ptr, 2, old_stride, num_vertices);
+                remap_copy_fixed(out_ptr, in_ptr, 2, old_stride, count);
                 break;
             case 4:
-                remap_copy_fixed(out_ptr, in_ptr, 4, old_stride, num_vertices);
+                remap_copy_fixed(out_ptr, in_ptr, 4, old_stride, count);
                 break;
             case 6:
-                remap_copy_fixed(out_ptr, in_ptr, 6, old_stride, num_vertices);
+                remap_copy_fixed(out_ptr, in_ptr, 6, old_stride, count);
                 break;
             case 8:
-                remap_copy_fixed(out_ptr, in_ptr, 8, old_stride, num_vertices);
+                remap_copy_fixed(out_ptr, in_ptr, 8, old_stride, count);
                 break;
             case 12:
                 remap_copy_fixed(out_ptr, in_ptr, 12, old_stride,
-                                 num_vertices);
+                                 count);
                 break;
             case 16:
                 remap_copy_fixed(out_ptr, in_ptr, 16, old_stride,
-                                 num_vertices);
+                                 count);
                 break;
             default:
                 remap_copy_fixed(out_ptr, in_ptr, new_stride, old_stride,
-                                 num_vertices);
+                                 count);
                 break;
             }
         }
 
-        r->vertex_attribute_offsets[attr_id] = attr_buffer_offset;
+        /* bound first_vertex vertices before the copy (never below 0:
+         * remap_unaligned_attributes) */
+        r->vertex_attribute_offsets[attr_id] =
+            attr_buffer_offset - (VkDeviceSize)start_vertex * new_stride;
     }
 
 
@@ -4213,6 +4933,7 @@ void pgraph_vk_flush_draw(NV2AState *d)
     if (pg->draw_arrays_length) {
         NV2A_VK_DGROUP_BEGIN("Draw Arrays");
         nv2a_profile_inc_counter(NV2A_PROF_DRAW_ARRAYS);
+        nv2a_draw_calls += pg->draw_arrays_length;
 
         assert(pg->inline_elements_length == 0);
         assert(pg->inline_buffer_length == 0);
@@ -4228,10 +4949,14 @@ void pgraph_vk_flush_draw(NV2AState *d)
             max_element = MAX(max_element, pg->draw_arrays_start[i] + pg->draw_arrays_count[i]);
         }
         sync_vertex_ram_buffer(pg);
-        VertexBufferRemap remap = remap_unaligned_attributes(pg, max_element);
+        VertexBufferRemap remap =
+            remap_unaligned_attributes(pg, min_element, max_element);
 
-        begin_pre_draw(pg);
-        copy_remapped_attributes_to_inline_buffer(pg, remap, 0, max_element);
+        if (!begin_pre_draw(pg)) {
+            NV2A_VK_DGROUP_END();
+            return;
+        }
+        copy_remapped_attributes_to_inline_buffer(pg, remap, max_element);
         pgraph_vk_begin_debug_marker(r, r->command_buffer, RGBA_BLUE,
                                      "Draw Arrays");
         begin_draw(pg);
@@ -4253,6 +4978,7 @@ void pgraph_vk_flush_draw(NV2AState *d)
         assert(pg->inline_array_length == 0);
 
         nv2a_profile_inc_counter(NV2A_PROF_INLINE_ELEMENTS);
+        nv2a_draw_calls++;
 
         size_t index_data_size =
             pg->inline_elements_length * sizeof(pg->inline_elements[0]);
@@ -4269,10 +4995,14 @@ void pgraph_vk_flush_draw(NV2AState *d)
             d, min_element, max_element, false, 0,
             pg->inline_elements[pg->inline_elements_length - 1]);
         sync_vertex_ram_buffer(pg);
-        VertexBufferRemap remap = remap_unaligned_attributes(pg, max_element + 1);
+        VertexBufferRemap remap =
+            remap_unaligned_attributes(pg, min_element, max_element + 1);
 
-        begin_pre_draw(pg);
-        copy_remapped_attributes_to_inline_buffer(pg, remap, 0, max_element + 1);
+        if (!begin_pre_draw(pg)) {
+            NV2A_VK_DGROUP_END();
+            return;
+        }
+        copy_remapped_attributes_to_inline_buffer(pg, remap, max_element + 1);
         VkDeviceSize buffer_offset = pgraph_vk_update_index_buffer(
             pg, pg->inline_elements, index_data_size);
         pgraph_vk_begin_debug_marker(r, r->command_buffer, RGBA_BLUE,
@@ -4293,6 +5023,7 @@ void pgraph_vk_flush_draw(NV2AState *d)
     } else if (pg->inline_buffer_length) {
         NV2A_VK_DGROUP_BEGIN("Inline Buffer");
         nv2a_profile_inc_counter(NV2A_PROF_INLINE_BUFFERS);
+        nv2a_draw_calls++;
         assert(pg->inline_array_length == 0);
 
         size_t vertex_data_size = pg->inline_buffer_length * sizeof(float) * 4;
@@ -4315,7 +5046,10 @@ void pgraph_vk_flush_draw(NV2AState *d)
         }
         ensure_buffer_space(pg, BUFFER_VERTEX_INLINE_STAGING, offset);
 
-        begin_pre_draw(pg);
+        if (!begin_pre_draw(pg)) {
+            NV2A_VK_DGROUP_END();
+            return;
+        }
         VkDeviceSize buffer_offset = pgraph_vk_update_vertex_inline_buffer(
             pg, data, sizes, r->num_active_vertex_attribute_descriptions);
         pgraph_vk_begin_debug_marker(r, r->command_buffer, RGBA_BLUE,
@@ -4332,6 +5066,7 @@ void pgraph_vk_flush_draw(NV2AState *d)
     } else if (pg->inline_array_length) {
         NV2A_VK_DGROUP_BEGIN("Inline Array");
         nv2a_profile_inc_counter(NV2A_PROF_INLINE_ARRAYS);
+        nv2a_draw_calls++;
 
         VkDeviceSize inline_array_data_size = pg->inline_array_length * 4;
         ensure_buffer_space(pg, BUFFER_VERTEX_INLINE_STAGING,
@@ -4357,7 +5092,10 @@ void pgraph_vk_flush_draw(NV2AState *d)
         pgraph_vk_bind_vertex_attributes(d, 0, index_count - 1, true,
                                          vertex_size, index_count - 1);
 
-        begin_pre_draw(pg);
+        if (!begin_pre_draw(pg)) {
+            NV2A_VK_DGROUP_END();
+            return;
+        }
         void *inline_array_data = pg->inline_array;
         VkDeviceSize buffer_offset = pgraph_vk_update_vertex_inline_buffer(
             pg, &inline_array_data, &inline_array_data_size, 1);
