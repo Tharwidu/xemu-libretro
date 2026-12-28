@@ -1,17 +1,36 @@
-# xemu libretro core
+# xemu libretro core for EmuVR
 
-A [libretro](https://www.libretro.com/) core of [xemu](https://xemu.app), the original Xbox emulator, for RetroArch and other libretro frontends.
+Original Xbox emulation inside [EmuVR](https://www.emuvr.net/) and other frontends built on RetroArch 1.7.5: a [libretro](https://www.libretro.com/) core of [xemu](https://xemu.app).
 
-The emulator is upstream's: this repository follows [xemu-project/xemu](https://github.com/xemu-project/xemu) and adds the libretro frontend in `ui/libretro.c`. It holds the core only; upstream's standalone UI, packaging and CI are not part of it (the paths are listed in `.upstream-excluded`). The version the core reports is upstream's, with the upstream commit it is merged to (`upstream.version`). The core is currently on xemu 0.8.136-53, commit 478b4f4961 of 28 September 2026.
+It is [WizzardSK's xemu-libretro](https://github.com/WizzardSK/xemu-libretro), the core RetroArch itself offers, with a few changes that make it show a picture and run at full speed in EmuVR. **On a current RetroArch, use WizzardSK's core**, from Online Updater > Core Downloader.
 
-## Downloads
+**[Download the latest build](https://github.com/Tharwidu/xemu-libretro/releases)** (Windows x64, which is what EmuVR loads on Linux too).
 
-The core is built by libretro's buildbot for Windows and Linux (x86_64, aarch64), and is installed from RetroArch: Online Updater > Core Downloader. Every push to the `libretro` branch is also built in [Actions](https://github.com/WizzardSK/xemu-libretro/actions/workflows/libretro.yml), macOS (Apple Silicon, Intel) and Android (arm64-v8a, x86_64) included; the builds are the artifacts of a run, and downloading them needs a GitHub login.
+## Install in EmuVR
 
-- **Linux:** `xemu_libretro.so` and `libslirp.so.0`; put both into RetroArch's `cores` folder. glibc builds, they do not load into a musl frontend.
-- **macOS:** `xemu_libretro.dylib` and the folder `xemu_libretro_libs`; put both into RetroArch's `cores` folder.
-- **Windows:** `xemu_libretro.dll`.
-- **Android:** `xemu_libretro_android.so`, Android 10 or newer.
+1. Close EmuVR.
+2. Drop the `RetroArch` folder from the zip over EmuVR's own `RetroArch` folder.
+3. Put your own `mcpx_1.0.bin` and `Complex_4627v1.03.bin` into `RetroArch/system/xemu/` (see *Setup*).
+4. Put games into `Games/Xbox/`, with a file `emuvr_core.txt` holding `media = "Xbox"` and `core = "xemu_libretro"`.
+5. Run the Game Scanner.
+
+The zip's `README.txt` has the details, the options worth knowing and the known limits.
+
+## What is different here
+
+| Change | Why |
+|---|---|
+| Frames come from the core's own Vulkan device (or OpenGL contexts) as plain pixels: *Frame Output: Software*, the default | EmuVR's RetroArch has no Vulkan, and on shared OpenGL contexts games fell to a few frames a second |
+| A compatibility OpenGL context for frontends that do not state a preference | with *Frame Output: Hardware*, EmuVR's TV stayed black |
+| The core keeps itself to 59.94 Hz | EmuVR runs RetroArch without vsync, and nothing else would |
+| *Audio Thread* off by default | with it on, Halo 2's menus fell back to its intro |
+| *Skip Boot Animation* off by default | the console's own start is part of the fun |
+
+Everything else, the emulation above all, is xemu's and WizzardSK's work. What changed when is in [CHANGELOG.md](CHANGELOG.md).
+
+This fork is written with [Claude Code](https://claude.com/claude-code), Anthropic's agentic coding tool, and tested against real games before a release.
+
+The rest of this page is about the core itself and applies to both.
 
 ## Setup
 
