@@ -566,7 +566,7 @@ static char opt_dvd_path[4096] = "";
 static char system_dir[4096] = "";
 bool xemu_libretro_has_xbe_patches(const char *image);
 static int  opt_memory_mb = 64;
-static bool opt_skip_boot_anim = true;
+static bool opt_skip_boot_anim = false;
 static bool opt_hard_fpu = true;
 /* The fork's CPU boost (Tovarichtch/xemu), on by default there. Its smooth
  * first play (shader seeding) is always on: no case for turning it off

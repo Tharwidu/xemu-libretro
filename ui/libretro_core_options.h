@@ -174,8 +174,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         },
         "disabled"
     },
-    /* On by default, unlike standalone: it breaks nothing, and the animation
-     * only holds up the game (NNshi) */
+    /* Off by default in this fork, as in standalone: the console's own start
+     * is part of what EmuVR is for. Upstream has it on, as the animation only
+     * holds up the game (NNshi). */
     {
         "xemu_skip_boot_anim",
         "Skip Boot Animation",
@@ -188,7 +189,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
             { "enabled",  "Enabled" },
             { NULL, NULL },
         },
-        "enabled"
+        "disabled"
     },
     /* NOTE: File path options (bootrom, bios, hdd, eeprom) are not exposed
      * as core options because they require text input which core options
